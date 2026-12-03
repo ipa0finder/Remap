@@ -9,6 +9,11 @@
 #include <algorithm>
 #include <cmath>
 #include <vector>
+#include <string>
+#include <map>
+#include <fstream>
+#include <sstream>
+#include <cstdlib>
 #include <dispatch/dispatch.h>
 
 static NSError *RIFEErr(NSString *msg) {
@@ -88,27 +93,83 @@ void NegMat(const ncnn::Mat& a, ncnn::Mat& o) {
     }
 }
 
-NSString *FindFile(NSString *dir, NSString *prefix, NSString *ext) {
-    NSArray<NSString *> *items = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)];
-    for (NSString *f in items) {
-        if ([f hasPrefix:prefix] && [f.pathExtension isEqualToString:ext]) return [dir stringByAppendingPathComponent:f];
+// BEGIN_SIZE
+// Expected size of the .bin that belongs to a .param (weights stored as fp16 or fp32, each with a 4-byte tag).
+size_t ExpectedBinSize(const std::string& path, bool fp16) {
+    std::ifstream f(path);
+    std::string line;
+    if (!std::getline(f, line)) return 0;
+    if (!std::getline(f, line)) return 0;
+    int layerCount = 0;
+    { std::istringstream is(line); is >> layerCount; }
+    size_t total = 0;
+    for (int i = 0; i < layerCount && std::getline(f, line); i++) {
+        std::istringstream is(line);
+        std::string type, name, tok;
+        int nin = 0, nout = 0;
+        is >> type >> name >> nin >> nout;
+        for (int k = 0; k < nin + nout; k++) is >> tok;
+        std::map<int, long> P;
+        while (is >> tok) {
+            const size_t eq = tok.find('=');
+            if (eq == std::string::npos) continue;
+            const int key = atoi(tok.substr(0, eq).c_str());
+            if (key < 0) continue;
+            P[key] = atol(tok.substr(eq + 1).c_str());
+        }
+        auto g = [&](int k) -> long { auto it = P.find(k); return it == P.end() ? 0 : it->second; };
+        long w = 0, b = 0;
+        if (type == "Convolution" || type == "ConvolutionDepthWise" || type == "Deconvolution" || type == "DeconvolutionDepthWise") {
+            w = g(6); if (g(5)) b = g(0);
+        } else if (type == "InnerProduct") {
+            w = g(2); if (g(1)) b = g(0);
+        } else if (type == "PReLU") {
+            total += 4 * (size_t)g(0);
+            continue;
+        } else {
+            continue;
+        }
+        total += 4 + (fp16 ? (((size_t)w * 2 + 3) / 4 * 4) : (size_t)w * 4) + 4 * (size_t)b;
     }
-    return nil;
+    return total;
+}
+// END_SIZE
+
+// Finds a model anywhere under root by CONTENT, not by file name: a .param containing marker, and the .bin whose size matches it.
+BOOL FindModel(NSString *root, NSString *marker, NSString **paramOut, NSString **binOut) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *params = [NSMutableArray array];
+    NSMutableArray<NSString *> *bins = [NSMutableArray array];
+    for (NSString *rel in [fm enumeratorAtPath:root]) {
+        NSString *full = [root stringByAppendingPathComponent:rel];
+        if ([rel.pathExtension isEqualToString:@"param"]) [params addObject:full];
+        else if ([rel.pathExtension isEqualToString:@"bin"]) [bins addObject:full];
+    }
+    [params sortUsingSelector:@selector(compare:)];
+    for (NSString *p in params) {
+        NSString *txt = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+        if (!txt || [txt rangeOfString:marker].location == NSNotFound) continue;
+        const unsigned long long e16 = ExpectedBinSize(p.UTF8String, true), e32 = ExpectedBinSize(p.UTF8String, false);
+        for (NSString *b in bins) {
+            const unsigned long long sz = [[fm attributesOfItemAtPath:b error:nil] fileSize];
+            if (sz == e16 || sz == e32) { *paramOut = p; *binOut = b; return YES; }
+        }
+    }
+    return NO;
 }
 
-// Returns nil on success, otherwise an error message. Finds <prefix>*.param and <prefix>*.bin in dir.
-NSString *LoadNet(ncnn::Net& net, NSString *dir, NSString *prefix, BOOL useGPU) {
+// Returns nil on success, otherwise an error message.
+NSString *LoadNet(ncnn::Net& net, NSString *root, NSString *marker, NSString *label, BOOL useGPU) {
     (void)useGPU;
 #if NCNN_VULKAN
     net.opt.use_vulkan_compute = useGPU;
     if (useGPU) { net.opt.use_fp16_packed = true; net.opt.use_fp16_storage = true; net.opt.use_fp16_arithmetic = false; }
 #endif
-    NSString *p = FindFile(dir, prefix, @"param");
-    NSString *b = FindFile(dir, prefix, @"bin");
-    if (!p || !b) return [NSString stringWithFormat:@"Missing %@ .param/.bin in %@", prefix, dir.lastPathComponent];
+    NSString *p = nil, *b = nil;
+    if (!FindModel(root, marker, &p, &b)) return [NSString stringWithFormat:@"%@ not found in the app (missing file, or its .bin has the wrong size)", label];
     net.register_custom_layer("rife.Warp", RifeWarp_layer_creator);
     if (net.load_param(p.UTF8String) != 0 || net.load_model(b.UTF8String) != 0)
-        return [NSString stringWithFormat:@"Could not load %@ model", prefix];
+        return [NSString stringWithFormat:@"Could not load %@", label];
     return nil;
 }
 
@@ -172,11 +233,11 @@ bool AnimeMid(ncnn::Net& flowNet, ncnn::Net& ctxNet, ncnn::Net& fusionNet,
         _kind = model;
         NSString *msg = nil;
         if (model == RIFEModelKindV4) {
-            msg = LoadNet(_flow, directory, @"flownet", useGPU);
+            msg = LoadNet(_flow, directory, @"in2", @"RIFE v4 model", useGPU);
         } else if (model == RIFEModelKindAnime) {
-            msg = LoadNet(_flow, directory, @"flownet", useGPU);
-            if (!msg) msg = LoadNet(_ctx, directory, @"contextnet", useGPU);
-            if (!msg) msg = LoadNet(_fusion, directory, @"fusionnet", useGPU);
+            msg = LoadNet(_flow, directory, @"input0", @"Anime flownet", useGPU);
+            if (!msg) msg = LoadNet(_ctx, directory, @"flow.1", @"Anime contextnet", useGPU);
+            if (!msg) msg = LoadNet(_fusion, directory, @"img0", @"Anime fusionnet", useGPU);
         } else {
             msg = @"Unknown RIFE model";
         }
