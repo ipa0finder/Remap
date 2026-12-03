@@ -66,6 +66,7 @@ struct ExportSheet: View {
     func done(_ url: URL) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Finished").font(.headline)
+            Text(job.summary).font(.footnote).opacity(0.6)
             ShareLink(item: url) {
                 Text("Save or share video").font(.system(size: 17, weight: .bold, design: .rounded))
                     .frame(maxWidth: .infinity).padding(.vertical, 15).background(Theme.grad, in: Capsule())
