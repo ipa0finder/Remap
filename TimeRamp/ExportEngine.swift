@@ -141,8 +141,8 @@ final class ExportJob: ObservableObject {
         var rife: RIFEInterpolator?
         var note = ""
         if opts.mode != .blend {
-            let sub = opts.mode == .anime ? "Models/anime" : "Models/v4"
-            let dir = Bundle.main.resourceURL!.appendingPathComponent(sub).path
+            // Models are found by content anywhere under Models/, so folder layout does not matter.
+            let dir = Bundle.main.resourceURL!.appendingPathComponent("Models").path
             do {
                 rife = try RIFEInterpolator(model: RIFEModelKind(rawValue: opts.mode == .anime ? 1 : 0)!, directory: dir, useGPU: false)
             } catch {
