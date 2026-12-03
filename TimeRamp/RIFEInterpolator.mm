@@ -26,7 +26,7 @@ public:
         const int w = img.w, h = img.h, c = img.c;
         if (flow.w != w || flow.h != h || flow.c < 2) return -1;
         ncnn::Mat& out = tops[0];
-        out.create(w, h, c, 4u, opt.blob_allocator);
+        out.create(w, h, c, (size_t)4u, opt.blob_allocator);
         if (out.empty()) return -100;
         const float* fx = flow.channel(0);
         const float* fy = flow.channel(1);
@@ -68,7 +68,7 @@ ncnn::Mat PrepareInput(CVPixelBufferRef pb, int wp, int hp) {
 }
 
 void LerpMat(const ncnn::Mat& a, const ncnn::Mat& b, float t, ncnn::Mat& o) {
-    o.create(a.w, a.h, a.c, 4u);
+    o.create(a.w, a.h, a.c, (size_t)4u);
     const int n = a.w * a.h;
     for (int q = 0; q < a.c; q++) {
         const float* pa = a.channel(q);
@@ -79,7 +79,7 @@ void LerpMat(const ncnn::Mat& a, const ncnn::Mat& b, float t, ncnn::Mat& o) {
 }
 
 void NegMat(const ncnn::Mat& a, ncnn::Mat& o) {
-    o.create(a.w, a.h, a.c, 4u);
+    o.create(a.w, a.h, a.c, (size_t)4u);
     const int n = a.w * a.h;
     for (int q = 0; q < a.c; q++) {
         const float* pa = a.channel(q);
