@@ -141,7 +141,7 @@ final class ExportJob: ObservableObject {
         var note = ""
         if opts.mode == .rife {
             let dir = Bundle.main.resourceURL!.appendingPathComponent("Models/v4").path
-            rife = try? RIFEInterpolator(model: .v4, directory: dir, useGPU: false)
+            rife = try? RIFEInterpolator(model: RIFEModelKind(rawValue: 0)!, directory: dir, useGPU: false)
             if rife == nil { note = " (RIFE model missing, using blend)" }
         }
 
