@@ -154,7 +154,9 @@ final class ExportJob: ObservableObject {
         let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("TimeRamp-\(Int(Date().timeIntervalSince1970)).mp4")
         try? FileManager.default.removeItem(at: outURL)
         let writer = try AVAssetWriter(outputURL: outURL, fileType: .mp4)
-        let bitrate = Int(min(max(Double(w * h) * outFPS * 0.12, 4_000_000), 80_000_000))
+        // Match or beat the source's quality: at least the source bitrate (scaled for higher fps), and never below 0.25 bits per pixel.
+        let srcRate = Double(track.estimatedDataRate) * max(1, outFPS / srcFPS)
+        let bitrate = Int(min(max(max(srcRate, Double(w * h) * outFPS * 0.25), 8_000_000), 100_000_000))
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: w, AVVideoHeightKey: h,
             AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bitrate,
