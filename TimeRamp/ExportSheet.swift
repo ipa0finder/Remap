@@ -39,7 +39,7 @@ struct ExportSheet: View {
                     HStack { Text("Sensitivity").font(.footnote).opacity(0.6); Slider(value: $opts.cutSensitivity, in: 0.05...0.4).tint(Theme.cyan) }
                 }
                 toggle("De-duplicate frames", $opts.dedupe, "For anime on 2s/3s: interpolate across unique frames")
-                toggle("AI only below 1× speed", $opts.aiOnlyWhenSlow, "Faster parts use the nearest source frame")
+                toggle("Skip AI when speeding up", $opts.aiOnlyWhenSlow, "Fast parts use the nearest source frame. Raising the frame rate still uses AI.")
                 Text("Audio is not included in this version.").font(.footnote).opacity(0.5)
                 Button {
                     guard let url = player.url else { return }
