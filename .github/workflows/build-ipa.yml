@@ -29,8 +29,16 @@ jobs:
             -sdk iphoneos -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             HEADER_SEARCH_PATHS="$NCNN_INC $NCNN_INC_PARENT" build 2>&1 | tee build.log || {
-              echo "---- first errors ----"
-              grep -E "error:|fatal error" build.log | sort -u | head -15 | while IFS= read -r l; do echo "::error::${l}"; done
+              {
+                echo "== LINKER =="
+                grep -E -A14 -m1 "Undefined symbols|duplicate symbol" build.log | head -24
+                grep -E "^ld: |ld: (error|framework|library|building)" build.log | awk '!s[$0]++' | head -8
+                echo "== COMPILER =="
+                grep -E "error:" build.log | grep -v "linker command" | awk '!s[$0]++' | head -8
+                echo "== FRAMEWORKS =="
+                for f in ncnn openmp; do lipo -info Frameworks/$f.framework/$f 2>&1 | head -2; done
+              } > diag.txt
+              echo "::error title=Build diagnostics::$(awk 'BEGIN{ORS="%0A"} {gsub(/%/,"%25"); print}' diag.txt)"
               exit 1
             }
           mkdir Payload && cp -R build/Build/Products/Release-iphoneos/TimeRamp.app Payload/
