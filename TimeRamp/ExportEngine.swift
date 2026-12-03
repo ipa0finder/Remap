@@ -189,7 +189,9 @@ final class ExportJob: ObservableObject {
             try checkCancel()
             let s = mapper.sample(n)
             var plan = analysis.plan(position: s.sourcePos, dedupe: opts.dedupe, sceneCuts: opts.sceneCuts)
-            if plan.needsInterpolation && opts.aiOnlyWhenSlow && curve.speed(at: s.sourceTime / duration) >= 1 {
+            // Source frames advanced per output frame: >= 1 means every output frame already lands on a new source frame.
+            let step = mapper.sample(n + 1).sourcePos - s.sourcePos
+            if plan.needsInterpolation && opts.aiOnlyWhenSlow && step >= 1 {
                 let pick = plan.t < 0.5 ? plan.a : plan.b
                 plan = FramePlan(a: pick, b: pick, t: 0)
             }
