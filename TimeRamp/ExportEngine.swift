@@ -3,7 +3,7 @@ import CoreVideo
 import Foundation
 
 struct ExportOptions {
-    enum Mode: String, CaseIterable { case rife = "RIFE v4", blend = "Frame blend" }
+    enum Mode: String, CaseIterable { case rife = "RIFE v4", anime = "RIFE anime", blend = "Frame blend" }
     var mode: Mode = .rife
     var outputFPS: Double = 0            // 0 = match source
     var sceneCuts = true
@@ -76,6 +76,7 @@ final class ExportJob: ObservableObject {
     @Published var running = false
     @Published var resultURL: URL?
     @Published var errorText: String?
+    @Published var summary = ""
     private let lock = NSLock()
     private var cancelled = false
 
@@ -139,10 +140,14 @@ final class ExportJob: ObservableObject {
 
         var rife: RIFEInterpolator?
         var note = ""
-        if opts.mode == .rife {
-            let dir = Bundle.main.resourceURL!.appendingPathComponent("Models/v4").path
-            rife = try? RIFEInterpolator(model: RIFEModelKind(rawValue: 0)!, directory: dir, useGPU: false)
-            if rife == nil { note = " (RIFE model missing, using blend)" }
+        if opts.mode != .blend {
+            let sub = opts.mode == .anime ? "Models/anime" : "Models/v4"
+            let dir = Bundle.main.resourceURL!.appendingPathComponent(sub).path
+            do {
+                rife = try RIFEInterpolator(model: RIFEModelKind(rawValue: opts.mode == .anime ? 1 : 0)!, directory: dir, useGPU: false)
+            } catch {
+                note = " (\(error.localizedDescription), using blend)"
+            }
         }
 
         // Writer
@@ -163,9 +168,20 @@ final class ExportJob: ObservableObject {
         guard writer.startWriting() else { throw writer.error ?? ExportError(message: "Cannot start writer") }
         writer.startSession(atSourceTime: .zero)
 
+        // Own output pool: never depend on the writer's pool, which can be nil.
+        let poolAttrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: w, kCVPixelBufferHeightKey as String: h,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+        var poolRef: CVPixelBufferPool?
+        CVPixelBufferPoolCreate(nil, nil, poolAttrs as CFDictionary, &poolRef)
+        guard let outPool = poolRef else { throw ExportError(message: "Could not create frame pool") }
+
         let frames = try SequentialFrames(asset: asset, track: track)
         let began = Date()
         var rifeFailed = false
+        var rifeError = ""
+        var aiFrames = 0, blendFrames = 0, heldFrames = 0
 
         for n in 0..<total {
             try checkCancel()
@@ -179,17 +195,20 @@ final class ExportJob: ObservableObject {
             guard let fa = bufs[plan.a] else { throw ExportError(message: "Decode failed at frame \(plan.a)") }
 
             var outBuf = fa
-            if plan.needsInterpolation, let fb = bufs[plan.b], let pool = adaptor.pixelBufferPool {
+            if plan.needsInterpolation {
+                guard let fb = bufs[plan.b] else { throw ExportError(message: "Decode failed at frame \(plan.b)") }
                 var dst: CVPixelBuffer?
-                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dst)
-                if let dst = dst {
-                    var done = false
-                    if let r = rife, !rifeFailed {
-                        do { try r.interpolate(from: fa, to: fb, t: plan.t, output: dst); done = true } catch { rifeFailed = true }
-                    }
-                    if !done { Blender.blend(fa, fb, t: plan.t, into: dst) }
-                    outBuf = dst
+                CVPixelBufferPoolCreatePixelBuffer(nil, outPool, &dst)
+                guard let dstBuf = dst else { throw ExportError(message: "Could not allocate an output frame") }
+                var done = false
+                if let r = rife, !rifeFailed {
+                    do { try r.interpolate(from: fa, to: fb, t: plan.t, output: dstBuf); done = true; aiFrames += 1 }
+                    catch { rifeFailed = true; rifeError = error.localizedDescription }
                 }
+                if !done { Blender.blend(fa, fb, t: plan.t, into: dstBuf); blendFrames += 1 }
+                outBuf = dstBuf
+            } else {
+                heldFrames += 1
             }
             while !input.isReadyForMoreMediaData { try checkCancel(); Thread.sleep(forTimeInterval: 0.004) }
             let pts = CMTime(seconds: Double(n) / outFPS, preferredTimescale: 60000)
@@ -207,6 +226,8 @@ final class ExportJob: ObservableObject {
         writer.finishWriting { sem.signal() }
         sem.wait()
         guard writer.status == .completed else { throw writer.error ?? ExportError(message: "Export failed") }
+        let summaryText = "\(aiFrames) AI frames, \(blendFrames) blended, \(heldFrames) original" + (rifeFailed ? " · AI failed: \(rifeError)" : "") + note
+        DispatchQueue.main.async { self.summary = summaryText }
         return outURL
     }
 }
