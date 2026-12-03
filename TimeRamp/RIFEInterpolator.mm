@@ -1,6 +1,11 @@
 #import "RIFEInterpolator.h"
+#if __has_include(<ncnn/net.h>)
 #include <ncnn/net.h>
 #include <ncnn/layer.h>
+#else
+#include <net.h>
+#include <layer.h>
+#endif
 #include <algorithm>
 #include <vector>
 #include <dispatch/dispatch.h>
