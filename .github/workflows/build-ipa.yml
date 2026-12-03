@@ -12,16 +12,23 @@ jobs:
           mkdir -p Frameworks && cd Frameworks
           gh release download --repo Tencent/ncnn --pattern 'ncnn-*-ios.zip' --clobber
           unzip -q ncnn-*-ios.zip -d ncnn_unz
+          find ncnn_unz -maxdepth 4 | head -60
           find ncnn_unz -type d \( -name ncnn.framework -o -name openmp.framework \) -prune -exec cp -R {} . \;
-          ls -d *.framework
           test -d ncnn.framework && test -d openmp.framework
+          NET_H=$(find "$PWD" -name net.h | head -1)
+          test -n "$NET_H" || { echo "::error::net.h not found in ncnn zip"; exit 1; }
+          D=$(dirname "$NET_H")
+          echo "NCNN_INC=$D" >> "$GITHUB_ENV"
+          echo "NCNN_INC_PARENT=$(dirname "$D")" >> "$GITHUB_ENV"
+          echo "net.h at $NET_H"
       - run: brew install xcodegen && xcodegen generate
       - name: Build unsigned
         run: |
           set -o pipefail
           xcodebuild -project TimeRamp.xcodeproj -scheme TimeRamp -configuration Release \
             -sdk iphoneos -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee build.log || {
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            HEADER_SEARCH_PATHS="$NCNN_INC $NCNN_INC_PARENT" build 2>&1 | tee build.log || {
               echo "---- first errors ----"
               grep -E "error:|fatal error" build.log | sort -u | head -15 | while IFS= read -r l; do echo "::error::${l}"; done
               exit 1
