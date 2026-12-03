@@ -136,7 +136,7 @@ size_t ExpectedBinSize(const std::string& path, bool fp16) {
 // END_SIZE
 
 // Finds a model anywhere under root by CONTENT, not by file name: a .param containing marker, and the .bin whose size matches it.
-BOOL FindModel(NSString *root, NSString *marker, NSString **paramOut, NSString **binOut) {
+BOOL FindModel(NSString *root, NSString *marker, NSString **paramOut, NSString **binOut, NSString **detail) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableArray<NSString *> *params = [NSMutableArray array];
     NSMutableArray<NSString *> *bins = [NSMutableArray array];
@@ -146,15 +146,24 @@ BOOL FindModel(NSString *root, NSString *marker, NSString **paramOut, NSString *
         else if ([rel.pathExtension isEqualToString:@"bin"]) [bins addObject:full];
     }
     [params sortUsingSelector:@selector(compare:)];
+    NSMutableString *binList = [NSMutableString string];
+    for (NSString *b in bins) {
+        const unsigned long long sz = [[fm attributesOfItemAtPath:b error:nil] fileSize];
+        [binList appendFormat:@"%@ (%llu) ", b.lastPathComponent, sz];
+    }
+    NSString *need = nil;
     for (NSString *p in params) {
         NSString *txt = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
         if (!txt || [txt rangeOfString:marker].location == NSNotFound) continue;
         const unsigned long long e16 = ExpectedBinSize(p.UTF8String, true), e32 = ExpectedBinSize(p.UTF8String, false);
+        need = [NSString stringWithFormat:@"%@ needs a .bin of %llu bytes", p.lastPathComponent, e16];
         for (NSString *b in bins) {
             const unsigned long long sz = [[fm attributesOfItemAtPath:b error:nil] fileSize];
             if (sz == e16 || sz == e32) { *paramOut = p; *binOut = b; return YES; }
         }
     }
+    if (need) *detail = [NSString stringWithFormat:@"%@; .bin files in the app: %@", need, binList.length ? binList : @"none"];
+    else *detail = [NSString stringWithFormat:@"no .param file for it (%lu .param files in the app)", (unsigned long)params.count];
     return NO;
 }
 
@@ -165,8 +174,8 @@ NSString *LoadNet(ncnn::Net& net, NSString *root, NSString *marker, NSString *la
     net.opt.use_vulkan_compute = useGPU;
     if (useGPU) { net.opt.use_fp16_packed = true; net.opt.use_fp16_storage = true; net.opt.use_fp16_arithmetic = false; }
 #endif
-    NSString *p = nil, *b = nil;
-    if (!FindModel(root, marker, &p, &b)) return [NSString stringWithFormat:@"%@ not found in the app (missing file, or its .bin has the wrong size)", label];
+    NSString *p = nil, *b = nil, *detail = nil;
+    if (!FindModel(root, marker, &p, &b, &detail)) return [NSString stringWithFormat:@"%@ not found: %@", label, detail];
     net.register_custom_layer("rife.Warp", RifeWarp_layer_creator);
     if (net.load_param(p.UTF8String) != 0 || net.load_model(b.UTF8String) != 0)
         return [NSString stringWithFormat:@"Could not load %@", label];
