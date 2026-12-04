@@ -29,11 +29,9 @@ struct ExportSheet: View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 16) {
                 label("Frame synthesis")
-                Picker("", selection: $opts.mode) { ForEach(ExportOptions.Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) } }.pickerStyle(.segmented)
+                SegmentedChips(options: ExportOptions.Mode.allCases.map { ($0.rawValue, $0) }, selection: $opts.mode)
                 label("Output frame rate")
-                Picker("", selection: $opts.outputFPS) {
-                    Text("Source").tag(0.0); Text("30").tag(30.0); Text("60").tag(60.0); Text("120").tag(120.0)
-                }.pickerStyle(.segmented)
+                SegmentedChips(options: [("Source", 0.0), ("30", 30.0), ("60", 60.0), ("120", 120.0)], selection: $opts.outputFPS)
                 toggle("Scene-cut detection", $opts.sceneCuts, "Hard cuts hold a frame instead of morphing")
                 if opts.sceneCuts {
                     HStack { Text("Sensitivity").font(.footnote).opacity(0.6); Slider(value: $opts.cutSensitivity, in: 0.05...0.4).tint(Theme.cyan) }
@@ -83,5 +81,31 @@ struct ExportSheet: View {
                 Text(sub).font(.system(size: 12)).opacity(0.5)
             }
         }.tint(Theme.cyan)
+    }
+}
+
+/// Button-based segmented control. The system segmented Picker needed several presses to register inside the scroll view.
+struct SegmentedChips<T: Hashable>: View {
+    let options: [(String, T)]
+    @Binding var selection: T
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(options.indices, id: \.self) { i in
+                let option = options[i]
+                Button {
+                    if selection != option.1 { Haptic.tick() }
+                    selection = option.1
+                } label: {
+                    Text(option.0)
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(selection == option.1 ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.white.opacity(0.09)), in: Capsule())
+                }
+                .buttonStyle(PressStyle())
+            }
+        }
     }
 }
