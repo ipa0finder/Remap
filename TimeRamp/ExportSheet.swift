@@ -32,6 +32,12 @@ struct ExportSheet: View {
                 SegmentedChips(options: ExportOptions.Mode.allCases.map { ($0.rawValue, $0) }, selection: $opts.mode)
                 label("Output frame rate")
                 SegmentedChips(options: [("Source", 0.0), ("30", 30.0), ("60", 60.0), ("120", 120.0)], selection: $opts.outputFPS)
+                label("Quality (speed)")
+                SegmentedChips(options: ExportOptions.Quality.allCases.map { ($0.rawValue, $0) }, selection: $opts.quality)
+                Text(qualityNote).font(.footnote).opacity(0.5)
+                if RIFEInterpolator.gpuAvailable() {
+                    toggle("Use GPU", $opts.useGPU, "Much faster. Experimental in this build.")
+                }
                 toggle("Scene-cut detection", $opts.sceneCuts, "Hard cuts hold a frame instead of morphing")
                 if opts.sceneCuts {
                     HStack { Text("Sensitivity").font(.footnote).opacity(0.6); Slider(value: $opts.cutSensitivity, in: 0.05...0.4).tint(Theme.cyan) }
@@ -69,6 +75,14 @@ struct ExportSheet: View {
                 Text("Save or share video").font(.system(size: 17, weight: .bold, design: .rounded))
                     .frame(maxWidth: .infinity).padding(.vertical, 15).background(Theme.grad, in: Capsule())
             }
+        }
+    }
+
+    var qualityNote: String {
+        switch opts.quality {
+        case .max: return "RIFE v4 runs at full size. Slowest, best flow."
+        case .balanced: return "RIFE v4 runs at half size, then warps the full-size frames. About 3-4x faster, full detail kept."
+        case .fast: return "RIFE v4 runs at quarter size, then warps full-size frames. Fastest. Anime uses one midpoint step."
         }
     }
 
