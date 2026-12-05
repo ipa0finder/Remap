@@ -4,16 +4,19 @@ import Foundation
 
 struct ExportOptions {
     enum Mode: String, CaseIterable { case rife = "RIFE v4", anime = "RIFE anime", blend = "Frame blend" }
+    enum Quality: String, CaseIterable { case max = "Max", balanced = "Balanced", fast = "Fast" }
     var mode: Mode = .rife
+    var quality: Quality = .balanced     // v4: network runs at full / 1/2 / 1/4 size, final warp always full size
+    var useGPU = false                   // only honored in the GPU build
     var outputFPS: Double = 0            // 0 = match source
     var sceneCuts = true
     var cutSensitivity = 0.15            // mean luma delta that counts as a hard cut
-    enum Quality: String, CaseIterable { case max = "Max", balanced = "Balanced", fast = "Fast" }
-    var quality: Quality = .balanced     // v4: network runs at full / 1/2 / 1/4 size, final warp always full size
-    var useGPU = false                   // only honored in the GPU build
     var dedupe = false                   // anime on 2s/3s: stretch interpolation across unique frames
     var dupThreshold = 0.004
-    var aiOnlyWhenSlow = true            // faster than 1x uses the nearest source frame, no synthesis
+    var aiOnlyWhenSlow = true            // frames that already land on a new source frame use that frame, no synthesis
+    var includeAudio = true              // audio follows the retiming: reversed, frozen (silent) and speed-changed like the video
+    var motionBlur = false               // averages source frames across the shutter on fast parts
+    var shutterAngle = 180.0             // degrees, 0...360
 }
 
 private struct ExportError: LocalizedError {
@@ -21,8 +24,31 @@ private struct ExportError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-/// Decodes the source once, in order, keeping only the frames the current plan needs.
-private final class SequentialFrames {
+private protocol FrameSource {
+    func frames(_ wanted: [Int]) -> [Int: CVPixelBuffer]
+}
+
+private func makePool(_ w: Int, _ h: Int) -> CVPixelBufferPool? {
+    let attrs: [String: Any] = [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey as String: w, kCVPixelBufferHeightKey as String: h,
+        kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+    var pool: CVPixelBufferPool?
+    CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &pool)
+    return pool
+}
+
+private func copyPixels(_ src: CVPixelBuffer, _ dst: CVPixelBuffer) {
+    CVPixelBufferLockBaseAddress(src, .readOnly); CVPixelBufferLockBaseAddress(dst, [])
+    defer { CVPixelBufferUnlockBaseAddress(src, .readOnly); CVPixelBufferUnlockBaseAddress(dst, []) }
+    guard let s = CVPixelBufferGetBaseAddress(src), let d = CVPixelBufferGetBaseAddress(dst) else { return }
+    let rows = CVPixelBufferGetHeight(dst), bytes = min(CVPixelBufferGetBytesPerRow(src), CVPixelBufferGetBytesPerRow(dst))
+    let ss = CVPixelBufferGetBytesPerRow(src), ds = CVPixelBufferGetBytesPerRow(dst)
+    for y in 0..<rows { memcpy(d + y * ds, s + y * ss, bytes) }
+}
+
+/// Decodes the source once, in order, keeping only the frames the current plan needs (forward-only edits).
+private final class SequentialFrames: FrameSource {
     private let reader: AVAssetReader
     private let output: AVAssetReaderTrackOutput
     private var next = 0
@@ -54,6 +80,62 @@ private final class SequentialFrames {
     }
 }
 
+/// Any-order access for reverse, freeze and motion blur. Decodes short chunks on demand and keeps a few as private copies,
+/// so the decoder's own buffers are released at once.
+private final class RandomAccessFrames: FrameSource {
+    private let asset: AVAsset, track: AVAssetTrack
+    private let fps: Double, total: Int, chunk: Int, t0: Double
+    private let pool: CVPixelBufferPool?
+    private var chunks: [Int: [Int: CVPixelBuffer]] = [:]
+    private var lru: [Int] = []
+
+    init(asset: AVAsset, track: AVAssetTrack, fps: Double, total: Int, width: Int, height: Int) {
+        self.asset = asset; self.track = track; self.fps = fps; self.total = total
+        t0 = track.timeRange.start.seconds
+        pool = makePool(width, height)
+        chunk = min(16, max(3, Int(200_000_000 / (3 * max(width * height * 4, 1)))))
+    }
+
+    func frames(_ wanted: [Int]) -> [Int: CVPixelBuffer] {
+        var res: [Int: CVPixelBuffer] = [:]
+        for w in wanted {
+            let idx = min(max(w, 0), total - 1), c = idx / chunk
+            if chunks[c] == nil { load(c) }
+            if let f = chunks[c]?[idx] { res[w] = f }
+            else if let near = chunks[c]?.min(by: { abs($0.key - idx) < abs($1.key - idx) })?.value { res[w] = near }
+        }
+        return res
+    }
+
+    private func load(_ c: Int) {
+        var dict: [Int: CVPixelBuffer] = [:]
+        let first = c * chunk, last = min(total - 1, first + chunk - 1)
+        if let reader = try? AVAssetReader(asset: asset) {
+            let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+            out.alwaysCopiesSampleData = false
+            let start = max(t0, t0 + (Double(first) - 0.5) / fps)
+            reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 60000),
+                                           duration: CMTime(seconds: Double(last - first + 2) / fps, preferredTimescale: 60000))
+            reader.add(out)
+            if reader.startReading() {
+                while let sb = out.copyNextSampleBuffer() {
+                    guard let pb = CMSampleBufferGetImageBuffer(sb) else { continue }
+                    let idx = Int(((CMSampleBufferGetPresentationTimeStamp(sb).seconds - t0) * fps).rounded())
+                    guard idx >= first && idx <= last, let pool = pool else { continue }
+                    var copy: CVPixelBuffer?
+                    CVPixelBufferPoolCreatePixelBuffer(nil, pool, &copy)
+                    if let copy = copy { copyPixels(pb, copy); dict[idx] = copy }
+                }
+            }
+        }
+        chunks[c] = dict
+        lru.removeAll { $0 == c }
+        lru.append(c)
+        while lru.count > 3 { chunks[lru.removeFirst()] = nil }
+    }
+}
+
 enum Blender {
     static func blend(_ a: CVPixelBuffer, _ b: CVPixelBuffer, t: Float, into o: CVPixelBuffer) {
         CVPixelBufferLockBaseAddress(a, .readOnly); CVPixelBufferLockBaseAddress(b, .readOnly); CVPixelBufferLockBaseAddress(o, [])
@@ -70,6 +152,135 @@ enum Blender {
             let po = bo.advanced(by: y * so).assumingMemoryBound(to: UInt8.self)
             for x in 0..<rowBytes { po[x] = UInt8((Int(pa[x]) * wi + Int(pb[x]) * wt) >> 8) }
         }
+    }
+
+    /// Equal-weight average of several frames (motion blur across the shutter).
+    static func average(_ bufs: [CVPixelBuffer], into o: CVPixelBuffer) {
+        guard !bufs.isEmpty else { return }
+        var bases: [UnsafeMutableRawPointer] = [], strides: [Int] = []
+        for b in bufs {
+            CVPixelBufferLockBaseAddress(b, .readOnly)
+            guard let base = CVPixelBufferGetBaseAddress(b) else { continue }
+            bases.append(base); strides.append(CVPixelBufferGetBytesPerRow(b))
+        }
+        CVPixelBufferLockBaseAddress(o, [])
+        defer {
+            for b in bufs { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
+            CVPixelBufferUnlockBaseAddress(o, [])
+        }
+        guard let bo = CVPixelBufferGetBaseAddress(o), !bases.isEmpty else { return }
+        let h = CVPixelBufferGetHeight(o), rowBytes = CVPixelBufferGetWidth(o) * 4, so = CVPixelBufferGetBytesPerRow(o)
+        let n = bases.count
+        DispatchQueue.concurrentPerform(iterations: h) { y in
+            let po = bo.advanced(by: y * so).assumingMemoryBound(to: UInt8.self)
+            let rows = (0..<n).map { bases[$0].advanced(by: y * strides[$0]).assumingMemoryBound(to: UInt8.self) }
+            for x in 0..<rowBytes {
+                var sum = 0
+                for r in rows { sum += Int(r[x]) }
+                po[x] = UInt8(sum / n)
+            }
+        }
+    }
+}
+
+/// Builds the output audio from the source PCM by following the same time map as the video, then feeds it to the writer.
+/// Reverse plays the samples backwards, freezes are silent, speed changes resample (pitch follows speed).
+private final class AudioFeeder {
+    let input: AVAssetWriterInput
+    private let pcm: [Float]           // interleaved stereo, 48 kHz
+    private let mapper: SpeedCurveMapper
+    private let sr = 48000.0
+    private let totalFrames: Int
+    private let blockFrames = 4800
+    private var written = 0
+
+    var finished: Bool { written >= totalFrames }
+    var nextTime: Double { Double(written) / sr }
+
+    init?(asset: AVAsset, mapper: SpeedCurveMapper, writer: AVAssetWriter) throws {
+        guard let track = asset.tracks(withMediaType: .audio).first else { return nil }
+        let reader = try AVAssetReader(asset: asset)
+        let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false,
+            AVSampleRateKey: 48000, AVNumberOfChannelsKey: 2])
+        reader.add(out)
+        guard reader.startReading() else { return nil }
+        var samples: [Float] = []
+        while let sb = out.copyNextSampleBuffer() {
+            guard let bb = CMSampleBufferGetDataBuffer(sb) else { continue }
+            let n = CMBlockBufferGetDataLength(bb)
+            var part = [Float](repeating: 0, count: n / 4)
+            part.withUnsafeMutableBytes { _ = CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: n, destination: $0.baseAddress!) }
+            samples.append(contentsOf: part)
+        }
+        guard samples.count > 8 else { return nil }
+        pcm = samples
+        self.mapper = mapper
+        totalFrames = Int(mapper.outputDuration * 48000)
+        input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC, AVNumberOfChannelsKey: 2, AVSampleRateKey: 48000, AVEncoderBitRateKey: 192_000])
+        input.expectsMediaDataInRealTime = false
+        guard writer.canAdd(input) else { return nil }
+        writer.add(input)
+    }
+
+    func pump(upTo limit: Double) {
+        while !finished && input.isReadyForMoreMediaData && nextTime <= limit { appendBlock() }
+    }
+
+    func flush() {
+        while !finished {
+            while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.004) }
+            appendBlock()
+        }
+        input.markAsFinished()
+    }
+
+    private func appendBlock() {
+        let n = min(blockFrames, totalFrames - written)
+        let srcFrames = pcm.count / 2
+        var out = [Float](repeating: 0, count: n * 2)
+        let hop = 32
+        var i = 0
+        var tau0 = mapper.sourceTime(atOutputTime: Double(written) / sr)
+        while i < n {
+            let len = min(hop, n - i)
+            let tau1 = mapper.sourceTime(atOutputTime: Double(written + i + hop) / sr)
+            let advance = abs(tau1 - tau0) * sr / Double(hop)          // source samples per output sample
+            if advance > 0.001 {
+                for j in 0..<len {
+                    let pos = (tau0 + (tau1 - tau0) * Double(j) / Double(hop)) * sr
+                    let i0 = Int(pos.rounded(.down))
+                    guard i0 >= 0 && i0 + 1 < srcFrames else { continue }
+                    let f = Float(pos - Double(i0))
+                    out[(i + j) * 2] = pcm[i0 * 2] * (1 - f) + pcm[(i0 + 1) * 2] * f
+                    out[(i + j) * 2 + 1] = pcm[i0 * 2 + 1] * (1 - f) + pcm[(i0 + 1) * 2 + 1] * f
+                }
+            }
+            tau0 = tau1
+            i += hop
+        }
+        var asbd = AudioStreamBasicDescription(mSampleRate: sr, mFormatID: kAudioFormatLinearPCM,
+                                               mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                                               mBytesPerPacket: 8, mFramesPerPacket: 1, mBytesPerFrame: 8,
+                                               mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
+        var fd: CMAudioFormatDescription?
+        CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0,
+                                       magicCookie: nil, extensions: nil, formatDescriptionOut: &fd)
+        let bytes = n * 8
+        var block: CMBlockBuffer?
+        CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: bytes, blockAllocator: nil,
+                                           customBlockSource: nil, offsetToData: 0, dataLength: bytes, flags: 0, blockBufferOut: &block)
+        if let block = block, let fd = fd {
+            out.withUnsafeBytes { _ = CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: bytes) }
+            var sb: CMSampleBuffer?
+            CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: nil, dataBuffer: block, formatDescription: fd, sampleCount: n,
+                                                                 presentationTimeStamp: CMTime(value: Int64(written), timescale: 48000),
+                                                                 packetDescriptions: nil, sampleBufferOut: &sb)
+            if let sb = sb { input.append(sb) }
+        }
+        written += n
     }
 }
 
@@ -92,14 +303,15 @@ final class ExportJob: ObservableObject {
         DispatchQueue.main.async { self.progress = p; self.status = s }
     }
 
-    /// Main thread. The curve is copied so later edits can't race the render.
-    func start(url: URL, curve: SpeedCurve, options: ExportOptions) {
+    /// Main thread. The curve and timeline are copied so later edits can't race the render.
+    func start(url: URL, curve: SpeedCurve, timeline: Timeline, options: ExportOptions) {
         let snap = SpeedCurve(); snap.keys = curve.keys
+        let tl = timeline.copy()
         running = true; resultURL = nil; errorText = nil; progress = 0; status = "Analyzing…"
         lock.lock(); cancelled = false; lock.unlock()
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let out = try self.run(url: url, curve: snap, opts: options)
+                let out = try self.run(url: url, curve: snap, timeline: tl, opts: options)
                 DispatchQueue.main.async { self.resultURL = out; self.running = false; self.status = "Done" }
             } catch {
                 DispatchQueue.main.async { self.errorText = error.localizedDescription; self.running = false }
@@ -107,7 +319,7 @@ final class ExportJob: ObservableObject {
         }
     }
 
-    private func run(url: URL, curve: SpeedCurve, opts: ExportOptions) throws -> URL {
+    private func run(url: URL, curve: SpeedCurve, timeline: Timeline, opts: ExportOptions) throws -> URL {
         let asset = AVURLAsset(url: url)
         guard let track = asset.tracks(withMediaType: .video).first else { throw ExportError(message: "No video track") }
         let duration = asset.duration.seconds
@@ -138,8 +350,9 @@ final class ExportJob: ObservableObject {
 
         let srcFPS = Double(analysis.frameCount) / duration
         let outFPS = opts.outputFPS > 0 ? opts.outputFPS : srcFPS
-        let mapper = SpeedCurveMapper(curve: curve, sourceDuration: duration, sourceFPS: srcFPS, outputFPS: outFPS)
+        let mapper = SpeedCurveMapper(curve: curve, timeline: timeline, sourceDuration: duration, sourceFPS: srcFPS, outputFPS: outFPS)
         let total = mapper.outputFrameCount
+        let shutter = opts.shutterAngle / 360
 
         var rife: RIFEInterpolator?
         var note = ""
@@ -157,11 +370,14 @@ final class ExportJob: ObservableObject {
 
         // Count the frames that will really need synthesis, so the time estimate is accurate.
         var synthTotal = 0
+        var countedPlan: FramePlan?
         for n in 0..<total {
             let s = mapper.sample(n)
             let p = analysis.plan(position: s.sourcePos, dedupe: opts.dedupe, sceneCuts: opts.sceneCuts)
-            let st = mapper.sample(n + 1).sourcePos - s.sourcePos
-            if p.needsInterpolation && !(opts.aiOnlyWhenSlow && st >= 1) { synthTotal += 1 }
+            let st = abs(mapper.sample(n + 1).sourcePos - s.sourcePos)
+            if (opts.motionBlur && st > 1.25) || !p.needsInterpolation || (opts.aiOnlyWhenSlow && st >= 1) { countedPlan = nil; continue }
+            if countedPlan != p { synthTotal += 1 }
+            countedPlan = p
         }
 
         // Writer
@@ -181,62 +397,96 @@ final class ExportJob: ObservableObject {
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: w, kCVPixelBufferHeightKey as String: h])
         writer.add(input)
+        let audio: AudioFeeder? = opts.includeAudio ? (try? AudioFeeder(asset: asset, mapper: mapper, writer: writer)) : nil
         guard writer.startWriting() else { throw writer.error ?? ExportError(message: "Cannot start writer") }
         writer.startSession(atSourceTime: .zero)
 
         // Own output pool: never depend on the writer's pool, which can be nil.
-        let poolAttrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: w, kCVPixelBufferHeightKey as String: h,
-            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
-        var poolRef: CVPixelBufferPool?
-        CVPixelBufferPoolCreate(nil, nil, poolAttrs as CFDictionary, &poolRef)
-        guard let outPool = poolRef else { throw ExportError(message: "Could not create frame pool") }
+        guard let outPool = makePool(w, h) else { throw ExportError(message: "Could not create frame pool") }
 
-        let frames = try SequentialFrames(asset: asset, track: track)
+        // Forward-only plain edits decode in one pass; reverse, freeze and motion blur need any-order access.
+        let frames: FrameSource
+        if !timeline.isTrivial || opts.motionBlur {
+            frames = RandomAccessFrames(asset: asset, track: track, fps: srcFPS, total: analysis.frameCount, width: w, height: h)
+        } else {
+            frames = try SequentialFrames(asset: asset, track: track)
+        }
         let began = Date()
         var rifeFailed = false
         var rifeError = ""
-        var aiFrames = 0, blendFrames = 0, heldFrames = 0
+        var aiFrames = 0, blendFrames = 0, heldFrames = 0, blurFrames = 0
         var synthDone = 0
         var synthSeconds = 0.0
+        var lastPlan: FramePlan?
+        var lastBuf: CVPixelBuffer?
 
         for n in 0..<total {
             try checkCancel()
             let s = mapper.sample(n)
             var plan = analysis.plan(position: s.sourcePos, dedupe: opts.dedupe, sceneCuts: opts.sceneCuts)
-            // Source frames advanced per output frame: >= 1 means every output frame already lands on a new source frame.
-            let step = mapper.sample(n + 1).sourcePos - s.sourcePos
+            // Source frames advanced per output frame (absolute: reverse counts too). >= 1 means every output frame lands on a new source frame.
+            let step = abs(mapper.sample(n + 1).sourcePos - s.sourcePos)
             if plan.needsInterpolation && opts.aiOnlyWhenSlow && step >= 1 {
                 let pick = plan.t < 0.5 ? plan.a : plan.b
                 plan = FramePlan(a: pick, b: pick, t: 0)
             }
-            let bufs = frames.frames(plan.a == plan.b ? [plan.a] : [plan.a, plan.b])
-            guard let fa = bufs[plan.a] else { throw ExportError(message: "Decode failed at frame \(plan.a)") }
 
-            var outBuf = fa
-            if plan.needsInterpolation {
-                guard let fb = bufs[plan.b] else { throw ExportError(message: "Decode failed at frame \(plan.b)") }
+            var outBuf: CVPixelBuffer
+            if opts.motionBlur && step > 1.25 {
+                // Average source frames spread across the shutter window around this frame's position.
+                let k = min(8, max(2, Int((step * shutter).rounded(.up)) + 1))
+                var idxs: [Int] = []
+                for j in 0..<k {
+                    let p = s.sourcePos + (Double(j) / Double(k - 1) - 0.5) * step * shutter
+                    idxs.append(min(max(Int(p.rounded()), 0), analysis.frameCount - 1))
+                }
+                let got = frames.frames(Array(Set(idxs)))
+                let list = idxs.compactMap { got[$0] }
                 var dst: CVPixelBuffer?
                 CVPixelBufferPoolCreatePixelBuffer(nil, outPool, &dst)
-                guard let dstBuf = dst else { throw ExportError(message: "Could not allocate an output frame") }
-                var done = false
-                let synthStart = Date()
-                if let r = rife, !rifeFailed {
-                    r.pairKey = (Int64(plan.a) << 32) | Int64(plan.b)
-                    do { try r.interpolate(from: fa, to: fb, t: plan.t, output: dstBuf); done = true; aiFrames += 1 }
-                    catch { rifeFailed = true; rifeError = error.localizedDescription }
-                }
-                if !done { Blender.blend(fa, fb, t: plan.t, into: dstBuf); blendFrames += 1 }
+                guard let dstBuf = dst, !list.isEmpty else { throw ExportError(message: "Motion blur failed at frame \(n)") }
+                Blender.average(list, into: dstBuf)
                 outBuf = dstBuf
-                synthDone += 1
-                synthSeconds += Date().timeIntervalSince(synthStart)
+                blurFrames += 1
+                lastPlan = nil
             } else {
-                heldFrames += 1
+                let bufs = frames.frames(plan.a == plan.b ? [plan.a] : [plan.a, plan.b])
+                guard let fa = bufs[plan.a] else { throw ExportError(message: "Decode failed at frame \(plan.a)") }
+                outBuf = fa
+                if plan.needsInterpolation, let lp = lastPlan, lp == plan, let lb = lastBuf {
+                    outBuf = lb                       // same pair and time as the previous frame (freeze): reuse it
+                    heldFrames += 1
+                } else if plan.needsInterpolation {
+                    guard let fb = bufs[plan.b] else { throw ExportError(message: "Decode failed at frame \(plan.b)") }
+                    var dst: CVPixelBuffer?
+                    CVPixelBufferPoolCreatePixelBuffer(nil, outPool, &dst)
+                    guard let dstBuf = dst else { throw ExportError(message: "Could not allocate an output frame") }
+                    var done = false
+                    let synthStart = Date()
+                    if let r = rife, !rifeFailed {
+                        r.pairKey = (Int64(plan.a) << 32) | Int64(plan.b)
+                        do { try r.interpolate(from: fa, to: fb, t: plan.t, output: dstBuf); done = true; aiFrames += 1 }
+                        catch { rifeFailed = true; rifeError = error.localizedDescription }
+                    }
+                    if !done { Blender.blend(fa, fb, t: plan.t, into: dstBuf); blendFrames += 1 }
+                    outBuf = dstBuf
+                    synthDone += 1
+                    synthSeconds += Date().timeIntervalSince(synthStart)
+                    lastPlan = plan
+                    lastBuf = dstBuf
+                } else {
+                    heldFrames += 1
+                    lastPlan = nil
+                }
             }
-            while !input.isReadyForMoreMediaData { try checkCancel(); Thread.sleep(forTimeInterval: 0.004) }
+            while !input.isReadyForMoreMediaData {
+                try checkCancel()
+                audio?.pump(upTo: Double(n) / outFPS + 1)
+                Thread.sleep(forTimeInterval: 0.004)
+            }
             let pts = CMTime(seconds: Double(n) / outFPS, preferredTimescale: 60000)
             if !adaptor.append(outBuf, withPresentationTime: pts) { throw writer.error ?? ExportError(message: "Write failed") }
+            audio?.pump(upTo: Double(n) / outFPS + 0.5)
 
             if n % 2 == 0 {
                 let frac = Double(n + 1) / Double(total)
@@ -247,11 +497,16 @@ final class ExportJob: ObservableObject {
             }
         }
         input.markAsFinished()
+        audio?.flush()
         let sem = DispatchSemaphore(value: 0)
         writer.finishWriting { sem.signal() }
         sem.wait()
         guard writer.status == .completed else { throw writer.error ?? ExportError(message: "Export failed") }
-        let summaryText = "\(aiFrames) AI frames, \(blendFrames) blended, \(heldFrames) original" + (rifeFailed ? " · AI failed: \(rifeError)" : "") + note
+        var summaryText = "\(aiFrames) AI frames, \(blendFrames) blended, \(heldFrames) original"
+        if blurFrames > 0 { summaryText += ", \(blurFrames) motion-blurred" }
+        summaryText += opts.includeAudio ? (audio != nil ? " · audio on" : " · no audio track") : " · audio off"
+        if rifeFailed { summaryText += " · AI failed: \(rifeError)" }
+        summaryText += note
         DispatchQueue.main.async { self.summary = summaryText }
         return outURL
     }
