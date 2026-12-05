@@ -1,0 +1,64 @@
+name: build-ipa-gpu
+on: [workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Join split model files
+        run: |
+          find Models -name '*.bin.001' | while read -r first; do
+            base="${first%.001}"
+            cat "$base".[0-9][0-9][0-9] > "$base"
+            rm -f "$base".[0-9][0-9][0-9]
+            ls -l "$base"
+          done
+      - name: Fetch ncnn (Vulkan) and MoltenVK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p Frameworks && cd Frameworks
+          gh release download --repo Tencent/ncnn --pattern 'ncnn-*-ios-vulkan.zip' --clobber
+          unzip -q ncnn-*-ios-vulkan.zip -d ncnn_unz
+          gh release download --repo KhronosGroup/MoltenVK --pattern 'MoltenVK-ios.tar' --clobber
+          mkdir mvk_unz && tar -xf MoltenVK-ios.tar -C mvk_unz
+          echo "--- ncnn zip:"; find ncnn_unz -maxdepth 4 | head -40
+          echo "--- MoltenVK:"; find mvk_unz -maxdepth 5 -name '*.xcframework' | head
+          find ncnn_unz -type d \( -name ncnn.framework -o -name glslang.framework -o -name openmp.framework \) -prune -exec cp -R {} . \;
+          find mvk_unz -type d -name MoltenVK.xcframework -prune -exec cp -R {} . \; 
+          ls -d *.framework *.xcframework
+          test -d ncnn.framework && test -d glslang.framework && test -d openmp.framework && test -d MoltenVK.xcframework
+          NET_H=$(find "$PWD" -name net.h | head -1)
+          test -n "$NET_H" || { echo "::error::net.h not found in ncnn zip"; exit 1; }
+          D=$(dirname "$NET_H")
+          echo "NCNN_INC=$D" >> "$GITHUB_ENV"
+          echo "NCNN_INC_PARENT=$(dirname "$D")" >> "$GITHUB_ENV"
+      - run: brew install xcodegen && xcodegen generate --spec project-gpu.yml
+      - name: Build unsigned
+        run: |
+          set -o pipefail
+          xcodebuild -project TimeRamp.xcodeproj -scheme TimeRamp -configuration Release \
+            -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            HEADER_SEARCH_PATHS="$NCNN_INC $NCNN_INC_PARENT" build 2>&1 | tee build.log || {
+              set +e
+              {
+                echo "== LINKER =="
+                grep -E -A14 -m1 "Undefined symbols|duplicate symbol" build.log | head -24
+                grep -E "^ld: |ld: (error|framework|library|building)" build.log | awk '!s[$0]++' | head -8
+                echo "== COMPILER =="
+                grep -E "error:" build.log | grep -v "linker command" | awk '!s[$0]++' | head -8
+                echo "== LOG TAIL =="
+                tail -n 25 build.log | cut -c1-220
+                echo "== FRAMEWORKS =="
+                for f in ncnn glslang openmp; do lipo -info Frameworks/$f.framework/$f 2>&1 | head -2; done
+              } > diag.txt
+              echo "::error title=Build diagnostics::$(awk 'BEGIN{ORS="%0A"} {gsub(/%/,"%25"); print}' diag.txt)"
+              exit 1
+            }
+          mkdir Payload && cp -R build/Build/Products/Release-iphoneos/TimeRamp.app Payload/
+          zip -r TimeRamp.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TimeRamp-GPU-ipa
+          path: TimeRamp.ipa
