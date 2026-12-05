@@ -15,6 +15,15 @@
 #include <sstream>
 #include <cstdlib>
 #include <dispatch/dispatch.h>
+#include <functional>
+#include <cmath>
+#if NCNN_VULKAN
+#if __has_include(<ncnn/gpu.h>)
+#include <ncnn/gpu.h>
+#else
+#include <gpu.h>
+#endif
+#endif
 
 static NSError *RIFEErr(NSString *msg) {
     return [NSError errorWithDomain:@"RIFE" code:1 userInfo:@{NSLocalizedDescriptionKey: msg}];
@@ -59,7 +68,76 @@ public:
 };
 DEFINE_LAYER_CREATOR(RifeWarp)
 
-ncnn::Mat PrepareInput(CVPixelBufferRef pb, int wp, int hp) {
+// BEGIN_PURE
+template <typename F> inline void ParallelRows(int h, F fn) {
+#ifdef __APPLE__
+    dispatch_apply((size_t)h, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t y) { fn((int)y); });
+#else
+    for (int y = 0; y < h; y++) fn(y);
+#endif
+}
+
+// Average f x f blocks (edge-clamped). dst is dw x dh with dw = ceil(sw / f).
+inline void BoxDownPlane(const float* src, int sw, int sh, int f, float* dst, int dw, int dh) {
+    const float inv = 1.f / (float)(f * f);
+    ParallelRows(dh, [=](int y) {
+        for (int x = 0; x < dw; x++) {
+            float sum = 0.f;
+            for (int yy = 0; yy < f; yy++) {
+                const int sy = std::min(y * f + yy, sh - 1);
+                for (int xx = 0; xx < f; xx++) sum += src[sy * sw + std::min(x * f + xx, sw - 1)];
+            }
+            dst[y * dw + x] = sum * inv;
+        }
+    });
+}
+
+// Bilinear upsample (half-pixel centers) of the valid sw x sh region of src (row stride = stride), values multiplied by mul.
+inline void UpBilinearPlane(const float* src, int stride, int sw, int sh, float* dst, int dw, int dh, float mul) {
+    const float rx = (float)sw / (float)dw, ry = (float)sh / (float)dh;
+    ParallelRows(dh, [=](int y) {
+        const float fy = ((float)y + 0.5f) * ry - 0.5f;
+        const int y0 = (int)std::floor(fy);
+        const float wy = fy - (float)y0;
+        const int ya = std::min(std::max(y0, 0), sh - 1), yb = std::min(std::max(y0 + 1, 0), sh - 1);
+        for (int x = 0; x < dw; x++) {
+            const float fx = ((float)x + 0.5f) * rx - 0.5f;
+            const int x0 = (int)std::floor(fx);
+            const float wx = fx - (float)x0;
+            const int xa = std::min(std::max(x0, 0), sw - 1), xb = std::min(std::max(x0 + 1, 0), sw - 1);
+            const float top = src[ya * stride + xa] * (1.f - wx) + src[ya * stride + xb] * wx;
+            const float bot = src[yb * stride + xa] * (1.f - wx) + src[yb * stride + xb] * wx;
+            dst[y * dw + x] = mul * (top * (1.f - wy) + bot * wy);
+        }
+    });
+}
+
+// out = warp(s0, flow0) * m + warp(s1, flow1) * (1 - m); backward bilinear warp with border clamp, same as rife.Warp.
+inline void WarpBlendPlane(const float* s0, const float* s1, const float* f0x, const float* f0y,
+                           const float* f1x, const float* f1y, const float* m, int w, int h, float* out) {
+    auto sample = [w, h](const float* s, float px, float py) {
+        const float sx = std::min(std::max(px, 0.f), (float)(w - 1));
+        const float sy = std::min(std::max(py, 0.f), (float)(h - 1));
+        const int x0 = (int)sx, y0 = (int)sy;
+        const int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
+        const float ax = sx - (float)x0, ay = sy - (float)y0;
+        const float top = s[y0 * w + x0] * (1.f - ax) + s[y0 * w + x1] * ax;
+        const float bot = s[y1 * w + x0] * (1.f - ax) + s[y1 * w + x1] * ax;
+        return top * (1.f - ay) + bot * ay;
+    };
+    ParallelRows(h, [=](int y) {
+        for (int x = 0; x < w; x++) {
+            const int i = y * w + x;
+            const float a = sample(s0, (float)x + f0x[i], (float)y + f0y[i]);
+            const float b = sample(s1, (float)x + f1x[i], (float)y + f1y[i]);
+            out[i] = a * m[i] + b * (1.f - m[i]);
+        }
+    });
+}
+// END_PURE
+
+
+ncnn::Mat PrepareFull(CVPixelBufferRef pb) {
     const int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb);
     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     ncnn::Mat rgb = ncnn::Mat::from_pixels((const unsigned char *)CVPixelBufferGetBaseAddress(pb),
@@ -67,6 +145,12 @@ ncnn::Mat PrepareInput(CVPixelBufferRef pb, int wp, int hp) {
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     const float norm[3] = {1 / 255.f, 1 / 255.f, 1 / 255.f};
     rgb.substract_mean_normalize(nullptr, norm);
+    return rgb;
+}
+
+ncnn::Mat PrepareInput(CVPixelBufferRef pb, int wp, int hp) {
+    const int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb);
+    ncnn::Mat rgb = PrepareFull(pb);
     ncnn::Mat padded;
     ncnn::copy_make_border(rgb, padded, 0, hp - h, 0, wp - w, ncnn::BORDER_REPLICATE, 0.f);
     return padded;
@@ -171,8 +255,11 @@ BOOL FindModel(NSString *root, NSString *marker, NSString **paramOut, NSString *
 NSString *LoadNet(ncnn::Net& net, NSString *root, NSString *marker, NSString *label, BOOL useGPU) {
     (void)useGPU;
 #if NCNN_VULKAN
-    net.opt.use_vulkan_compute = useGPU;
-    if (useGPU) { net.opt.use_fp16_packed = true; net.opt.use_fp16_storage = true; net.opt.use_fp16_arithmetic = false; }
+    if (useGPU && ncnn::get_gpu_count() > 0) {
+        net.opt.use_vulkan_compute = true;
+        net.set_vulkan_device(0);
+        net.opt.use_fp16_packed = true; net.opt.use_fp16_storage = true; net.opt.use_fp16_arithmetic = false;
+    }
 #endif
     NSString *p = nil, *b = nil, *detail = nil;
     if (!FindModel(root, marker, &p, &b, &detail)) return [NSString stringWithFormat:@"%@ not found: %@", label, detail];
@@ -228,6 +315,43 @@ bool AnimeMid(ncnn::Net& flowNet, ncnn::Net& ctxNet, ncnn::Net& fusionNet,
     ex.input("7", c1[0]); ex.input("8", c1[1]); ex.input("9", c1[2]); ex.input("10", c1[3]);
     return ex.extract("output", out) == 0;
 }
+
+// RIFE v4 at reduced cost: run the network on 1/f-size copies, take its final flow + mask, and do the last warp/blend at full size.
+// Blob "186" is the 4-channel flow (img0 -> 0,1; img1 -> 2,3) and "191" the sigmoid mask of the last stage of this graph.
+bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, float t, int f, ncnn::Mat& out) {
+    const int w = full0.w, h = full0.h;
+    const int wl = (w + f - 1) / f, hl = (h + f - 1) / f;
+    const int wp = (wl + 31) / 32 * 32, hp = (hl + 31) / 32 * 32;
+    ncnn::Mat lo0(wl, hl, 3), lo1(wl, hl, 3);
+    for (int q = 0; q < 3; q++) {
+        BoxDownPlane(full0.channel(q), w, h, f, lo0.channel(q), wl, hl);
+        BoxDownPlane(full1.channel(q), w, h, f, lo1.channel(q), wl, hl);
+    }
+    ncnn::Mat p0, p1;
+    ncnn::copy_make_border(lo0, p0, 0, hp - hl, 0, wp - wl, ncnn::BORDER_REPLICATE, 0.f);
+    ncnn::copy_make_border(lo1, p1, 0, hp - hl, 0, wp - wl, ncnn::BORDER_REPLICATE, 0.f);
+    ncnn::Mat ts(wp, hp, 1);
+    ts.fill(t);
+    ncnn::Mat flow, mask;
+    {
+        ncnn::Extractor ex = net.create_extractor();
+        ex.set_light_mode(false);
+        ex.input("in0", p0);
+        ex.input("in1", p1);
+        ex.input("in2", ts);
+        if (ex.extract("186", flow) != 0) return false;
+        if (ex.extract("191", mask) != 0) return false;
+    }
+    if (flow.c < 4 || mask.c < 1 || flow.w != wp || mask.w != wp) return false;
+    const float sx = (float)w / (float)wl, sy = (float)h / (float)hl;
+    ncnn::Mat fl(w, h, 4), mk(w, h, 1);
+    for (int q = 0; q < 4; q++) UpBilinearPlane(flow.channel(q), wp, wl, hl, fl.channel(q), w, h, (q % 2 == 0) ? sx : sy);
+    UpBilinearPlane(mask.channel(0), wp, wl, hl, mk.channel(0), w, h, 1.f);
+    out.create(w, h, 3, (size_t)4u);
+    for (int q = 0; q < 3; q++)
+        WarpBlendPlane(full0.channel(q), full1.channel(q), fl.channel(0), fl.channel(1), fl.channel(2), fl.channel(3), mk.channel(0), w, h, out.channel(q));
+    return true;
+}
 }
 
 @implementation RIFEInterpolator {
@@ -235,18 +359,40 @@ bool AnimeMid(ncnn::Net& flowNet, ncnn::Net& ctxNet, ncnn::Net& fusionNet,
     ncnn::Net _ctx;
     ncnn::Net _fusion;
     RIFEModelKind _kind;
+    int64_t _cacheKey;
+    ncnn::Mat _inA, _inB, _m50, _m25, _m75;
+    bool _h50, _h25, _h75;
+}
+
++ (BOOL)gpuAvailable {
+#if NCNN_VULKAN
+    static BOOL ok = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ncnn::create_gpu_instance();
+        ok = ncnn::get_gpu_count() > 0;
+    });
+    return ok;
+#else
+    return NO;
+#endif
 }
 
 - (nullable instancetype)initWithModel:(RIFEModelKind)model directory:(NSString *)directory useGPU:(BOOL)useGPU error:(NSError **)error {
     if ((self = [super init])) {
         _kind = model;
+        _pairKey = -1;
+        _cacheKey = -2;
+        _flowDivisor = 1;
+        _animeDepth = 2;
+        const BOOL gpu = useGPU && [RIFEInterpolator gpuAvailable];
         NSString *msg = nil;
         if (model == RIFEModelKindV4) {
-            msg = LoadNet(_flow, directory, @"in2", @"RIFE v4 model", useGPU);
+            msg = LoadNet(_flow, directory, @"in2", @"RIFE v4 model", gpu);
         } else if (model == RIFEModelKindAnime) {
-            msg = LoadNet(_flow, directory, @"input0", @"Anime flownet", useGPU);
-            if (!msg) msg = LoadNet(_ctx, directory, @"flow.1", @"Anime contextnet", useGPU);
-            if (!msg) msg = LoadNet(_fusion, directory, @"img0", @"Anime fusionnet", useGPU);
+            msg = LoadNet(_flow, directory, @"input0", @"Anime flownet", gpu);
+            if (!msg) msg = LoadNet(_ctx, directory, @"flow.1", @"Anime contextnet", gpu);
+            if (!msg) msg = LoadNet(_fusion, directory, @"img0", @"Anime fusionnet", gpu);
         } else {
             msg = @"Unknown RIFE model";
         }
@@ -268,38 +414,70 @@ bool AnimeMid(ncnn::Net& flowNet, ncnn::Net& ctxNet, ncnn::Net& fusionNet,
         }
     }
     const int wp = (w + 31) / 32 * 32, hp = (h + 31) / 32 * 32;
-    ncnn::Mat in0 = PrepareInput(a, wp, hp), in1 = PrepareInput(b, wp, hp);
     ncnn::Mat res;
+    bool paddedResult = true;
 
     if (_kind == RIFEModelKindV4) {
-        ncnn::Mat ts(wp, hp, 1);
-        ts.fill(t);
-        ncnn::Extractor ex = _flow.create_extractor();
-        ex.input("in0", in0);
-        ex.input("in1", in1);
-        ex.input("in2", ts);
-        if (ex.extract("out0", res) != 0) {
-            if (error) *error = RIFEErr(@"RIFE v4 inference failed");
-            return NO;
-        }
-    } else {
-        // Midpoint-only model: binary subdivision toward t, then a short linear blend for the remainder.
-        ncnn::Mat lo = in0, hi = in1;
-        float tl = 0.f, th = 1.f;
         bool done = false;
-        for (int d = 0; d < 2 && !done; d++) {
-            const float mid = (tl + th) * 0.5f;
-            ncnn::Mat m;
-            if (!AnimeMid(_flow, _ctx, _fusion, lo, hi, m)) {
-                if (error) *error = RIFEErr(@"RIFE anime inference failed");
+        if (_flowDivisor > 1) {
+            ncnn::Mat f0 = PrepareFull(a), f1 = PrepareFull(b);
+            if (V4Hybrid(_flow, f0, f1, t, (int)_flowDivisor, res)) { done = true; paddedResult = false; }
+        }
+        if (!done) {
+            ncnn::Mat in0 = PrepareInput(a, wp, hp), in1 = PrepareInput(b, wp, hp);
+            ncnn::Mat ts(wp, hp, 1);
+            ts.fill(t);
+            ncnn::Extractor ex = _flow.create_extractor();
+            ex.input("in0", in0);
+            ex.input("in1", in1);
+            ex.input("in2", ts);
+            if (ex.extract("out0", res) != 0) {
+                if (error) *error = RIFEErr(@"RIFE v4 inference failed");
                 return NO;
             }
-            if (std::fabs(t - mid) < 0.03f) { res = m; done = true; }
-            else if (t < mid) { hi = m; th = mid; }
-            else { lo = m; tl = mid; }
         }
-        if (!done) LerpMat(lo, hi, (t - tl) / (th - tl), res);
+    } else {
+        // Midpoint-only model. Midpoints (0.5, 0.25, 0.75) are computed once per frame pair and reused for every output frame in it.
+        const bool fresh = (_pairKey < 0) || (_pairKey != _cacheKey);
+        if (fresh) {
+            _cacheKey = _pairKey;
+            _inA = PrepareInput(a, wp, hp);
+            _inB = PrepareInput(b, wp, hp);
+            _h50 = _h25 = _h75 = false;
+        }
+        auto mid = [&](const ncnn::Mat& x, const ncnn::Mat& y, ncnn::Mat& m, bool& have) -> bool {
+            if (have) return true;
+            if (!AnimeMid(_flow, _ctx, _fusion, x, y, m)) return false;
+            have = true;
+            return true;
+        };
+        bool ok = mid(_inA, _inB, _m50, _h50);
+        if (ok) {
+            if (std::fabs(t - 0.5f) < 0.03f) {
+                res = _m50;
+            } else if (_animeDepth < 2) {
+                if (t < 0.5f) LerpMat(_inA, _m50, t / 0.5f, res); else LerpMat(_m50, _inB, (t - 0.5f) / 0.5f, res);
+            } else if (t < 0.5f) {
+                ok = mid(_inA, _m50, _m25, _h25);
+                if (ok) {
+                    if (std::fabs(t - 0.25f) < 0.03f) res = _m25;
+                    else if (t < 0.25f) LerpMat(_inA, _m25, t / 0.25f, res);
+                    else LerpMat(_m25, _m50, (t - 0.25f) / 0.25f, res);
+                }
+            } else {
+                ok = mid(_m50, _inB, _m75, _h75);
+                if (ok) {
+                    if (std::fabs(t - 0.75f) < 0.03f) res = _m75;
+                    else if (t < 0.75f) LerpMat(_m50, _m75, (t - 0.5f) / 0.25f, res);
+                    else LerpMat(_m75, _inB, (t - 0.75f) / 0.25f, res);
+                }
+            }
+        }
+        if (!ok) {
+            if (error) *error = RIFEErr(@"RIFE anime inference failed");
+            return NO;
+        }
     }
-    return WriteOutput(res, w, h, wp, hp, output);
+    return paddedResult ? WriteOutput(res, w, h, wp, hp, output) : WriteOutput(res, w, h, w, h, output);
 }
 @end
