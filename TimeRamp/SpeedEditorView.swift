@@ -3,6 +3,7 @@ import SwiftUI
 struct SpeedEditorView: View {
     @EnvironmentObject var curve: SpeedCurve
     @EnvironmentObject var player: PlayerModel
+    @EnvironmentObject var timeline: Timeline
     var onClose: () -> Void
     @State private var selected: UUID?
     @State private var preset = 0
@@ -56,7 +57,7 @@ struct SpeedEditorView: View {
                         .contentTransition(.numericText())
                         .animation(.easeOut(duration: 0.12), value: Int(curve.speed(at: player.progress) * 100))
                     Spacer()
-                    Text(String(format: "%.1fs → %.1fs", src, curve.outputDuration(source: src)))
+                    Text(String(format: "%.1fs → %.1fs", src, timeline.outputDuration(curve: curve, source: src)))
                         .font(.system(size: 13, weight: .semibold, design: .rounded)).foregroundColor(.white.opacity(0.5))
                 }
 
@@ -77,8 +78,28 @@ struct SpeedEditorView: View {
                     }
                 }
 
+                HStack(spacing: 8) {
+                    actionChip("Split", "scissors") { timeline.split(at: player.progress) }
+                    actionChip("Reverse", "arrow.left.arrow.right") { timeline.reverse(at: player.progress) }
+                    actionChip("Freeze", "snowflake") { timeline.freeze(at: player.progress) }
+                    actionChip("Delete", "trash") { timeline.delete(at: player.progress) }
+                }
+                if !timeline.isTrivial {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Array(timeline.summaryChips.enumerated()), id: \.offset) { _, c in
+                                Text(c).font(.system(size: 12, weight: .semibold, design: .rounded))
+                                    .padding(.horizontal, 10).padding(.vertical, 5)
+                                    .background(Color.white.opacity(0.09), in: Capsule())
+                            }
+                        }
+                    }
+                    Text("Preview follows the speed graph only. Reverse and freeze appear in the export.")
+                        .font(.system(size: 11)).foregroundColor(.white.opacity(0.4))
+                }
+
                 HStack(spacing: 24) {
-                    roundButton("arrow.counterclockwise") { Haptic.tap(); preset = 0; selected = nil; curve.reset() }
+                    roundButton("arrow.counterclockwise") { Haptic.tap(); preset = 0; selected = nil; curve.reset(); timeline.reset() }
                     roundButton("minus.diamond", enabled: canDelete) {
                         if let s = selected { curve.remove(s); selected = nil; Haptic.thud() }
                     }
@@ -96,8 +117,19 @@ struct SpeedEditorView: View {
             .padding(.horizontal, 16).padding(.top, 8)
         }
         .sheet(isPresented: $showExport) {
-            ExportSheet().environmentObject(curve).environmentObject(player)
+            ExportSheet().environmentObject(curve).environmentObject(player).environmentObject(timeline)
         }
+    }
+
+    func actionChip(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button { Haptic.tap(); action() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: icon).font(.system(size: 12, weight: .semibold))
+                Text(title).font(.system(size: 13, weight: .semibold, design: .rounded))
+            }
+            .foregroundColor(.white).frame(maxWidth: .infinity).padding(.vertical, 10)
+            .background(Color.white.opacity(0.09), in: Capsule())
+        }.buttonStyle(PressStyle())
     }
 
     func roundButton(_ name: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
