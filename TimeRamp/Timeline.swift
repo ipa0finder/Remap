@@ -1,0 +1,99 @@
+import SwiftUI
+
+/// One stretch of the edited clip, in output order. Positions are normalized source positions (0...1).
+struct Piece: Identifiable, Equatable {
+    enum Kind { case play, freeze }
+    var id = UUID()
+    var kind: Kind
+    var from: Double          // play: start position. freeze: the held position.
+    var to: Double            // play only. to < from means the piece plays in reverse.
+    var seconds: Double = 0   // freeze only: how long the frame is held.
+    var reversed: Bool { kind == .play && to < from }
+    var span: Double { abs(to - from) }
+}
+
+/// Split, reverse and freeze edits. The speed graph still shapes playback speed along the source position inside every play piece.
+final class Timeline: ObservableObject {
+    @Published var pieces: [Piece] = Timeline.initial()
+    static func initial() -> [Piece] { [Piece(kind: .play, from: 0, to: 1)] }
+
+    var isTrivial: Bool { pieces.count == 1 && pieces[0].kind == .play && pieces[0].from == 0 && pieces[0].to == 1 }
+    func reset() { pieces = Self.initial() }
+    func copy() -> Timeline { let t = Timeline(); t.pieces = pieces; return t }
+
+    private func playIndex(at p: Double) -> Int? {
+        pieces.firstIndex { $0.kind == .play && p >= min($0.from, $0.to) - 1e-9 && p <= max($0.from, $0.to) + 1e-9 }
+    }
+
+    func split(at p: Double) {
+        guard let i = playIndex(at: p) else { return }
+        let pc = pieces[i]
+        guard abs(p - pc.from) > 0.01, abs(p - pc.to) > 0.01 else { return }
+        var a = pc, b = pc
+        a.id = UUID(); b.id = UUID()
+        a.to = p; b.from = p
+        pieces.replaceSubrange(i...i, with: [a, b])
+    }
+
+    func reverse(at p: Double) {
+        guard let i = playIndex(at: p) else { return }
+        let pc = pieces[i]
+        pieces[i].from = pc.to
+        pieces[i].to = pc.from
+    }
+
+    /// Holds the frame at p for 1 s; tapping again at the same spot adds 0.5 s.
+    func freeze(at p: Double) {
+        if let i = pieces.firstIndex(where: { $0.kind == .freeze && abs($0.from - p) < 0.02 }) {
+            pieces[i].seconds += 0.5
+            return
+        }
+        guard let i = playIndex(at: p) else { return }
+        let pc = pieces[i]
+        var a = pc, b = pc
+        a.id = UUID(); b.id = UUID()
+        a.to = p; b.from = p
+        var parts: [Piece] = []
+        if a.span > 0.005 { parts.append(a) }
+        parts.append(Piece(kind: .freeze, from: p, to: p, seconds: 1))
+        if b.span > 0.005 { parts.append(b) }
+        pieces.replaceSubrange(i...i, with: parts)
+    }
+
+    /// Removes the freeze at p, or else the play piece under p (the last play piece is kept).
+    func delete(at p: Double) {
+        if let i = pieces.firstIndex(where: { $0.kind == .freeze && abs($0.from - p) < 0.02 }) {
+            pieces.remove(at: i)
+            return
+        }
+        guard pieces.filter({ $0.kind == .play }).count > 1, let i = playIndex(at: p) else { return }
+        pieces.remove(at: i)
+    }
+
+    /// Quick output length for the UI (the exporter uses SpeedCurveMapper, which is finer).
+    func outputDuration(curve: SpeedCurve, source: Double) -> Double {
+        var t = 0.0
+        for p in pieces {
+            switch p.kind {
+            case .freeze: t += p.seconds
+            case .play:
+                guard p.span > 0 else { continue }
+                let n = 200
+                for k in 0..<n {
+                    let u = p.from + (p.to - p.from) * (Double(k) + 0.5) / Double(n)
+                    t += source * p.span / Double(n) / curve.speed(at: u)
+                }
+            }
+        }
+        return t
+    }
+
+    var summaryChips: [String] {
+        pieces.map { p in
+            switch p.kind {
+            case .freeze: return String(format: "❄ %.1fs", p.seconds)
+            case .play:   return String(format: "%@ %d–%d%%", p.reversed ? "◀" : "▶", Int((min(p.from, p.to) * 100).rounded()), Int((max(p.from, p.to) * 100).rounded()))
+            }
+        }
+    }
+}
