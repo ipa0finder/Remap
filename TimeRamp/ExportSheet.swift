@@ -3,6 +3,7 @@ import SwiftUI
 struct ExportSheet: View {
     @EnvironmentObject var curve: SpeedCurve
     @EnvironmentObject var player: PlayerModel
+    @EnvironmentObject var timeline: Timeline
     @StateObject private var job = ExportJob()
     @State private var opts = ExportOptions()
     @Environment(\.dismiss) private var dismiss
@@ -38,16 +39,26 @@ struct ExportSheet: View {
                 if RIFEInterpolator.gpuAvailable() {
                     toggle("Use GPU", $opts.useGPU, "Much faster. Experimental in this build.")
                 }
-                toggle("Scene-cut detection", $opts.sceneCuts, "Hard cuts hold a frame instead of morphing")
+                toggle("Scene-cut & transition protection", $opts.sceneCuts, "Hard cuts, flashes and whip-cuts hold a frame instead of morphing between unrelated shots")
                 if opts.sceneCuts {
-                    HStack { Text("Sensitivity").font(.footnote).opacity(0.6); Slider(value: $opts.cutSensitivity, in: 0.05...0.4).tint(Theme.cyan) }
+                    HStack {
+                        Text("Sensitivity").font(.footnote).opacity(0.6)
+                        Slider(value: Binding(get: { 0.45 - opts.cutSensitivity }, set: { opts.cutSensitivity = 0.45 - $0 }), in: 0.05...0.40).tint(Theme.cyan)
+                    }
                 }
                 toggle("De-duplicate frames", $opts.dedupe, "For anime on 2s/3s: interpolate across unique frames")
                 toggle("Skip AI when speeding up", $opts.aiOnlyWhenSlow, "Fast parts use the nearest source frame. Raising the frame rate still uses AI.")
-                Text("Audio is not included in this version.").font(.footnote).opacity(0.5)
+                toggle("Include audio", $opts.includeAudio, "Follows the edit: reversed, silent on freezes, pitch follows speed.")
+                toggle("Motion blur", $opts.motionBlur, "Blends source frames across the shutter on fast parts.")
+                if opts.motionBlur {
+                    HStack {
+                        Text("Shutter \(Int(opts.shutterAngle))°").font(.footnote).opacity(0.6)
+                        Slider(value: $opts.shutterAngle, in: 45...360, step: 15).tint(Theme.cyan)
+                    }
+                }
                 Button {
                     guard let url = player.url else { return }
-                    Haptic.thud(); job.start(url: url, curve: curve, options: opts)
+                    Haptic.thud(); job.start(url: url, curve: curve, timeline: timeline, options: opts)
                 } label: {
                     Text("Start export").font(.system(size: 17, weight: .bold, design: .rounded))
                         .frame(maxWidth: .infinity).padding(.vertical, 15).background(Theme.grad, in: Capsule())
