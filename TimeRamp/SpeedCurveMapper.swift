@@ -6,45 +6,75 @@ struct RemapSample {
     let sourcePos: Double    // fractional source frame index (sourceTime * sourceFPS)
 }
 
-/// Turns the speed graph into exact source timestamps for every output frame.
-/// Graph semantics: x = position in the source clip, y = playback speed there.
-/// Output time is the integral of 1/speed over the source, inverted by table lookup,
-/// so time can never run backwards or drift when the speed ramps.
+/// Turns the speed graph plus the split/reverse/freeze pieces into an exact source timestamp for every output frame.
+/// Inside a play piece, output time is the integral of 1/speed along the source position, inverted by table lookup,
+/// so time never jumps or drifts when speed ramps. Reverse pieces walk the same path backwards; freezes hold one position.
 final class SpeedCurveMapper {
     let sourceDuration: Double, sourceFPS: Double, outputFPS: Double
     let outputDuration: Double
     let outputFrameCount: Int
-    private let cum: [Double]
-    private let n = 4096
 
-    /// Call on the main thread: the curve is snapshotted here, so the mapper is safe to use on worker queues.
-    init(curve: SpeedCurve, sourceDuration: Double, sourceFPS: Double, outputFPS: Double) {
+    private struct Seg {
+        let outStart: Double
+        let play: Bool
+        let a: Double, b: Double
+        let cum: [Double]
+    }
+    private var segs: [Seg] = []
+    private let steps = 2048
+
+    /// Call on the main thread: the curve and pieces are snapshotted here, so the mapper is safe on worker queues.
+    init(curve: SpeedCurve, timeline: Timeline, sourceDuration: Double, sourceFPS: Double, outputFPS: Double) {
         self.sourceDuration = sourceDuration
         self.sourceFPS = sourceFPS
         self.outputFPS = outputFPS
-        let steps = 4096
-        let dt = sourceDuration / Double(steps)
-        var c = [0.0]
-        c.reserveCapacity(steps + 1)
-        for k in 0..<steps {
-            let u = (Double(k) + 0.5) / Double(steps)
-            c.append(c[k] + dt / curve.speed(at: u))
+        var t = 0.0
+        var built: [Seg] = []
+        for p in timeline.pieces {
+            switch p.kind {
+            case .freeze:
+                guard p.seconds > 0 else { continue }
+                built.append(Seg(outStart: t, play: false, a: p.from, b: p.from, cum: []))
+                t += p.seconds
+            case .play:
+                let span = abs(p.to - p.from)
+                guard span > 0 else { continue }
+                var c = [0.0]
+                c.reserveCapacity(steps + 1)
+                let dt = sourceDuration * span / Double(steps)
+                for k in 0..<steps {
+                    let s = (Double(k) + 0.5) / Double(steps)
+                    c.append(c[k] + dt / curve.speed(at: p.from + (p.to - p.from) * s))
+                }
+                built.append(Seg(outStart: t, play: true, a: p.from, b: p.to, cum: c))
+                t += c[steps]
+            }
         }
-        cum = c
-        outputDuration = c[steps]
-        outputFrameCount = max(1, Int((c[steps] * outputFPS).rounded(.down)))
+        if built.isEmpty { built.append(Seg(outStart: 0, play: false, a: 0, b: 0, cum: [])) }
+        segs = built
+        outputDuration = t
+        outputFrameCount = max(1, Int((t * outputFPS).rounded(.down)))
     }
 
     func sourceTime(atOutputTime T: Double) -> Double {
         let t = min(max(T, 0), outputDuration)
-        var lo = 0, hi = n
-        while hi - lo > 1 {
-            let mid = (lo + hi) / 2
-            if cum[mid] <= t { lo = mid } else { hi = mid }
+        var lo = 0, hi = segs.count - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if segs[mid].outStart <= t { lo = mid } else { hi = mid - 1 }
         }
-        let span = cum[lo + 1] - cum[lo]
-        let f = span > 0 ? (t - cum[lo]) / span : 0
-        return (Double(lo) + f) / Double(n) * sourceDuration
+        let s = segs[lo]
+        guard s.play else { return s.a * sourceDuration }
+        let local = t - s.outStart
+        var l = 0, h = steps
+        while h - l > 1 {
+            let m = (l + h) / 2
+            if s.cum[m] <= local { l = m } else { h = m }
+        }
+        let span = s.cum[l + 1] - s.cum[l]
+        let f = span > 0 ? (local - s.cum[l]) / span : 0
+        let frac = (Double(l) + f) / Double(steps)
+        return (s.a + (s.b - s.a) * frac) * sourceDuration
     }
 
     func sample(_ i: Int) -> RemapSample {
