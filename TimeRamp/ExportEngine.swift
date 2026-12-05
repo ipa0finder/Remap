@@ -8,6 +8,9 @@ struct ExportOptions {
     var outputFPS: Double = 0            // 0 = match source
     var sceneCuts = true
     var cutSensitivity = 0.15            // mean luma delta that counts as a hard cut
+    enum Quality: String, CaseIterable { case max = "Max", balanced = "Balanced", fast = "Fast" }
+    var quality: Quality = .balanced     // v4: network runs at full / 1/2 / 1/4 size, final warp always full size
+    var useGPU = false                   // only honored in the GPU build
     var dedupe = false                   // anime on 2s/3s: stretch interpolation across unique frames
     var dupThreshold = 0.004
     var aiOnlyWhenSlow = true            // faster than 1x uses the nearest source frame, no synthesis
@@ -144,10 +147,21 @@ final class ExportJob: ObservableObject {
             // Models are found by content anywhere under Models/, so folder layout does not matter.
             let dir = Bundle.main.resourceURL!.appendingPathComponent("Models").path
             do {
-                rife = try RIFEInterpolator(model: RIFEModelKind(rawValue: opts.mode == .anime ? 1 : 0)!, directory: dir, useGPU: false)
+                rife = try RIFEInterpolator(model: RIFEModelKind(rawValue: opts.mode == .anime ? 1 : 0)!, directory: dir, useGPU: opts.useGPU && RIFEInterpolator.gpuAvailable())
+                rife?.flowDivisor = opts.quality == .max ? 1 : (opts.quality == .balanced ? 2 : 4)
+                rife?.animeDepth = opts.quality == .max ? 2 : 1
             } catch {
                 note = " (\(error.localizedDescription), using blend)"
             }
+        }
+
+        // Count the frames that will really need synthesis, so the time estimate is accurate.
+        var synthTotal = 0
+        for n in 0..<total {
+            let s = mapper.sample(n)
+            let p = analysis.plan(position: s.sourcePos, dedupe: opts.dedupe, sceneCuts: opts.sceneCuts)
+            let st = mapper.sample(n + 1).sourcePos - s.sourcePos
+            if p.needsInterpolation && !(opts.aiOnlyWhenSlow && st >= 1) { synthTotal += 1 }
         }
 
         // Writer
@@ -184,6 +198,8 @@ final class ExportJob: ObservableObject {
         var rifeFailed = false
         var rifeError = ""
         var aiFrames = 0, blendFrames = 0, heldFrames = 0
+        var synthDone = 0
+        var synthSeconds = 0.0
 
         for n in 0..<total {
             try checkCancel()
@@ -205,12 +221,16 @@ final class ExportJob: ObservableObject {
                 CVPixelBufferPoolCreatePixelBuffer(nil, outPool, &dst)
                 guard let dstBuf = dst else { throw ExportError(message: "Could not allocate an output frame") }
                 var done = false
+                let synthStart = Date()
                 if let r = rife, !rifeFailed {
+                    r.pairKey = (Int64(plan.a) << 32) | Int64(plan.b)
                     do { try r.interpolate(from: fa, to: fb, t: plan.t, output: dstBuf); done = true; aiFrames += 1 }
                     catch { rifeFailed = true; rifeError = error.localizedDescription }
                 }
                 if !done { Blender.blend(fa, fb, t: plan.t, into: dstBuf); blendFrames += 1 }
                 outBuf = dstBuf
+                synthDone += 1
+                synthSeconds += Date().timeIntervalSince(synthStart)
             } else {
                 heldFrames += 1
             }
@@ -218,11 +238,12 @@ final class ExportJob: ObservableObject {
             let pts = CMTime(seconds: Double(n) / outFPS, preferredTimescale: 60000)
             if !adaptor.append(outBuf, withPresentationTime: pts) { throw writer.error ?? ExportError(message: "Write failed") }
 
-            if n % 4 == 0 {
+            if n % 2 == 0 {
                 let frac = Double(n + 1) / Double(total)
-                let el = Date().timeIntervalSince(began)
-                let eta = frac > 0.01 ? Int(el / frac - el) : 0
-                post(0.1 + 0.9 * frac, "Rendering \(n + 1)/\(total) · \(eta)s left\(note)\(rifeFailed ? " · RIFE failed, blending" : "")")
+                let perFrame = synthDone > 0 ? synthSeconds / Double(synthDone) : 0
+                let eta = Int(perFrame * Double(max(synthTotal - synthDone, 0)))
+                let etaText = synthDone > 0 ? (eta >= 90 ? " · ~\(eta / 60) min left" : " · ~\(eta)s left") : ""
+                post(0.1 + 0.9 * frac, "Frame \(n + 1)/\(total) · \(synthDone)/\(synthTotal) synthesized\(etaText)\(note)\(rifeFailed ? " · RIFE failed, blending" : "")")
             }
         }
         input.markAsFinished()
