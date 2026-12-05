@@ -15,10 +15,12 @@ final class FrameAnalysis {
     static let sigW = 64, sigH = 36
     var cutThreshold: Double   // mean luma delta (0...1) above which a frame starts a new scene
     var dupThreshold: Double   // mean luma delta below which a frame counts as a held duplicate
+    var histThreshold = 0.25   // luma histogram distance a real cut must also exceed (fast motion changes pixels, not the histogram)
     private(set) var isCut: [Bool] = []
     private(set) var runStart: [Int] = []
     private(set) var nextRun: [Int] = []
     private var sigs: [[UInt8]] = []
+    private var hists: [[Float]] = []
 
     init(cutThreshold: Double = 0.15, dupThreshold: Double = 0.004) {
         self.cutThreshold = cutThreshold
@@ -33,12 +35,16 @@ final class FrameAnalysis {
             isCut.append(false); runStart.append(0)
         } else {
             let d = Self.meanAbsDiff(sigs[i - 1], s)
-            let cut = d > cutThreshold
+            let hd = Self.histDistance(hists[i - 1], Self.histogram(s))
+            // A cut changes pixels AND the overall tone distribution. Fast motion and whip pans change pixels but keep the histogram.
+            // A huge pixel change is a cut regardless (hard flash, inversion).
+            let cut = (d > cutThreshold && hd > histThreshold) || d > cutThreshold * 2.5
             let dup = !cut && d < dupThreshold
             isCut.append(cut)
             runStart.append(dup ? runStart[i - 1] : i)
         }
         sigs.append(s)
+        hists.append(Self.histogram(s))
     }
 
     /// Call once after the last append.
@@ -68,6 +74,23 @@ final class FrameAnalysis {
         if t < snap { return FramePlan(a: a, b: a, t: 0) }
         if t > 1 - snap { return FramePlan(a: b, b: b, t: 0) }
         return FramePlan(a: a, b: b, t: Float(t))
+    }
+
+    /// 32-bin luma histogram, normalized to sum 1.
+    static func histogram(_ s: [UInt8]) -> [Float] {
+        var h = [Float](repeating: 0, count: 32)
+        guard !s.isEmpty else { return h }
+        for v in s { h[Int(v) >> 3] += 1 }
+        let inv = 1 / Float(s.count)
+        for i in 0..<32 { h[i] *= inv }
+        return h
+    }
+
+    /// Total-variation distance between two normalized histograms, 0...1.
+    static func histDistance(_ a: [Float], _ b: [Float]) -> Double {
+        var sum: Float = 0
+        for i in 0..<min(a.count, b.count) { sum += abs(a[i] - b[i]) }
+        return Double(sum) * 0.5
     }
 
     static func meanAbsDiff(_ a: [UInt8], _ b: [UInt8]) -> Double {
