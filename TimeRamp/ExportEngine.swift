@@ -80,14 +80,19 @@ private final class SequentialFrames: FrameSource {
     }
 }
 
-/// Any-order access for reverse, freeze and motion blur. Decodes short chunks on demand and keeps a few as private copies,
-/// so the decoder's own buffers are released at once.
+/// Any-order access for reverse, freeze and motion blur. Frames come from short chunks kept as private copies (so the decoder's own
+/// buffers are released at once). Moving forward continues one running reader, so every frame is decoded once; only a backward or far
+/// jump restarts a reader (which costs a decode from the previous keyframe).
 private final class RandomAccessFrames: FrameSource {
     private let asset: AVAsset, track: AVAssetTrack
     private let fps: Double, total: Int, chunk: Int, t0: Double
     private let pool: CVPixelBufferPool?
     private var chunks: [Int: [Int: CVPixelBuffer]] = [:]
     private var lru: [Int] = []
+    private var reader: AVAssetReader?
+    private var output: AVAssetReaderTrackOutput?
+    private var nextChunk = -1
+    private var pending: (idx: Int, buf: CVPixelBuffer)?
 
     init(asset: AVAsset, track: AVAssetTrack, fps: Double, total: Int, width: Int, height: Int) {
         self.asset = asset; self.track = track; self.fps = fps; self.total = total
@@ -108,31 +113,62 @@ private final class RandomAccessFrames: FrameSource {
     }
 
     private func load(_ c: Int) {
-        var dict: [Int: CVPixelBuffer] = [:]
-        let first = c * chunk, last = min(total - 1, first + chunk - 1)
-        if let reader = try? AVAssetReader(asset: asset) {
-            let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
-            out.alwaysCopiesSampleData = false
-            let start = max(t0, t0 + (Double(first) - 0.5) / fps)
-            reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 60000),
-                                           duration: CMTime(seconds: Double(last - first + 2) / fps, preferredTimescale: 60000))
-            reader.add(out)
-            if reader.startReading() {
-                while let sb = out.copyNextSampleBuffer() {
-                    guard let pb = CMSampleBufferGetImageBuffer(sb) else { continue }
-                    let idx = Int(((CMSampleBufferGetPresentationTimeStamp(sb).seconds - t0) * fps).rounded())
-                    guard idx >= first && idx <= last, let pool = pool else { continue }
-                    var copy: CVPixelBuffer?
-                    CVPixelBufferPoolCreatePixelBuffer(nil, pool, &copy)
-                    if let copy = copy { copyPixels(pb, copy); dict[idx] = copy }
-                }
+        if c != nextChunk {
+            if nextChunk >= 0 && c > nextChunk && c - nextChunk <= 3 {
+                var k = nextChunk
+                while k < c { store(k, readChunk(k)); k += 1 }      // read through the chunks in between
+            } else {
+                restart(at: c)
             }
         }
+        store(c, readChunk(c))
+    }
+
+    private func store(_ c: Int, _ dict: [Int: CVPixelBuffer]) {
         chunks[c] = dict
         lru.removeAll { $0 == c }
         lru.append(c)
         while lru.count > 3 { chunks[lru.removeFirst()] = nil }
+    }
+
+    private func restart(at c: Int) {
+        reader?.cancelReading()
+        reader = nil; output = nil; pending = nil; nextChunk = -1
+        guard let r = try? AVAssetReader(asset: asset) else { return }
+        let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        out.alwaysCopiesSampleData = false
+        let start = max(t0, t0 + (Double(c * chunk) - 0.5) / fps)
+        r.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 60000), duration: .positiveInfinity)
+        r.add(out)
+        guard r.startReading() else { return }
+        reader = r; output = out; nextChunk = c
+    }
+
+    /// Reads the frames of chunk c from the running reader (which must be positioned at c).
+    private func readChunk(_ c: Int) -> [Int: CVPixelBuffer] {
+        var dict: [Int: CVPixelBuffer] = [:]
+        let first = c * chunk, last = min(total - 1, first + chunk - 1)
+        guard let out = output, let pool = pool else { nextChunk = -1; return dict }
+        func accept(_ idx: Int, _ pb: CVPixelBuffer) {
+            guard idx >= first && idx <= last else { return }
+            var copy: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &copy)
+            if let copy = copy { copyPixels(pb, copy); dict[idx] = copy }
+        }
+        if let p = pending {
+            pending = nil
+            if p.idx > last { pending = p; nextChunk = c + 1; return dict }
+            accept(p.idx, p.buf)
+        }
+        while let sb = out.copyNextSampleBuffer() {
+            guard let pb = CMSampleBufferGetImageBuffer(sb) else { continue }
+            let idx = Int(((CMSampleBufferGetPresentationTimeStamp(sb).seconds - t0) * fps).rounded())
+            if idx > last { pending = (idx, pb); break }
+            accept(idx, pb)
+        }
+        nextChunk = c + 1
+        return dict
     }
 }
 
@@ -374,11 +410,13 @@ final class ExportJob: ObservableObject {
         // Count the frames that will really need synthesis, so the time estimate is accurate.
         var synthTotal = 0
         var countedPlan: FramePlan?
+        var blurNeeded = 0
         for n in 0..<total {
             let s = mapper.sample(n)
             let p = analysis.plan(position: s.sourcePos, dedupe: opts.dedupe, sceneCuts: opts.sceneCuts)
             let st = abs(mapper.sample(n + 1).sourcePos - s.sourcePos)
-            if (opts.motionBlur && st > 1.25) || !p.needsInterpolation || (opts.aiOnlyWhenSlow && st >= 1) { countedPlan = nil; continue }
+            if opts.motionBlur && st > 1.25 { blurNeeded += 1; countedPlan = nil; continue }
+            if !p.needsInterpolation || (opts.aiOnlyWhenSlow && st >= 1) { countedPlan = nil; continue }
             if countedPlan != p { synthTotal += 1 }
             countedPlan = p
         }
@@ -409,7 +447,7 @@ final class ExportJob: ObservableObject {
 
         // Forward-only plain edits decode in one pass; reverse, freeze and motion blur need any-order access.
         let frames: FrameSource
-        if !timeline.isTrivial || opts.motionBlur {
+        if !timeline.isTrivial || blurNeeded > 0 {
             frames = RandomAccessFrames(asset: asset, track: track, fps: srcFPS, total: analysis.frameCount, width: w, height: h)
         } else {
             frames = try SequentialFrames(asset: asset, track: track)
