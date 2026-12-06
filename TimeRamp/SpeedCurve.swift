@@ -70,8 +70,8 @@ final class SpeedCurve: ObservableObject {
 
     @discardableResult
     func add(at t: Double) -> UUID? {
-        guard !keys.contains(where: { abs($0.t - t) < 0.02 }),
-              let idx = keys.firstIndex(where: { $0.t > t }), idx > 0 else { return nil }
+        if let near = keys.first(where: { abs($0.t - t) < 0.02 }) { return near.id }
+        guard let idx = keys.firstIndex(where: { $0.t > t }), idx > 0 else { return nil }
         let eps = 0.005
         let slope = (value(at: t + eps) - value(at: t - eps)) / (2 * eps)
         let d = 0.05
