@@ -8,6 +8,7 @@ struct SpeedEditorView: View {
     @State private var selected: UUID?
     @State private var preset = 0
     @State private var showExport = false
+    @State private var graphBusy = false
 
     private let presets: [(String, [(Double, Double)])] = [
         ("Normal", [(0, 0), (1, 0)]),
@@ -32,8 +33,16 @@ struct SpeedEditorView: View {
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 14) {
                         ZStack {
-                            PlayerView(player: player.player)
-                            if !player.hasVideo {
+                            Color.black
+                            if let img = player.previewImage {
+                                Image(decorative: img, scale: 1).resizable().scaledToFit()
+                            }
+                            if player.loading {
+                                VStack(spacing: 8) {
+                                    ProgressView().tint(Theme.cyan)
+                                    Text("Preparing preview…").font(.system(size: 13, weight: .medium, design: .rounded))
+                                }.foregroundColor(.white.opacity(0.6))
+                            } else if !player.hasVideo {
                                 VStack(spacing: 8) {
                                     Image(systemName: "film").font(.system(size: 30, weight: .light))
                                     Text("Import a clip from Home").font(.system(size: 14, weight: .medium, design: .rounded))
@@ -54,7 +63,7 @@ struct SpeedEditorView: View {
                                 .font(.system(size: 13, weight: .semibold, design: .rounded)).foregroundColor(.white.opacity(0.5))
                         }
 
-                        SpeedGraphView(curve: curve, progress: $player.progress, selected: $selected, onScrub: { player.seek($0) })
+                        SpeedGraphView(curve: curve, progress: $player.progress, selected: $selected, onScrub: { player.seek($0) }, onInteract: { graphBusy = $0 })
 
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
@@ -108,16 +117,19 @@ struct SpeedEditorView: View {
                                     actionChip("+0.5 s", "plus") { timeline.adjustFreeze(by: 0.5) }
                                 }
                             }
-                            Text("Preview follows the speed graph only. Reverse and freeze appear in the export. Use the reset button to undo all edits.")
+                            Text("The preview plays your edit: speed graph, split, reverse and freeze. RIFE frames and motion blur appear in the export. The reset button undoes all edits.")
                                 .font(.system(size: 11)).foregroundColor(.white.opacity(0.4)).frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                     .padding(.horizontal, 16).padding(.bottom, 12)
                 }
+                .scrollDisabled(graphBusy)
 
                 controls.padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 10)
             }
         }
+        .onChange(of: curve.keys) { _ in player.invalidate() }
+        .onChange(of: timeline.pieces) { _ in player.invalidate() }
         .sheet(isPresented: $showExport) {
             ExportSheet().environmentObject(curve).environmentObject(player).environmentObject(timeline)
         }
@@ -149,7 +161,7 @@ struct SpeedEditorView: View {
                     .frame(width: 68, height: 68).background(Theme.grad, in: Circle())
                     .shadow(color: Theme.blue.opacity(0.5), radius: 14, y: 6)
             }.buttonStyle(PressStyle())
-            roundButton("plus.diamond") { if let id = curve.add(at: player.progress) { selected = id; Haptic.thud() } }
+            roundButton("plus.diamond") { if let id = curve.add(at: player.progress) { selected = id; Haptic.thud() } else { Haptic.tick() } }
             roundButton("scope") { selected = nil; Haptic.tick() }
         }
     }
