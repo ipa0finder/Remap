@@ -5,6 +5,7 @@ struct SpeedGraphView: View {
     @Binding var progress: Double
     @Binding var selected: UUID?
     var onScrub: (Double) -> Void
+    var onInteract: (Bool) -> Void = { _ in }
 
     @State private var zoom: CGFloat = 1
     @State private var baseZoom: CGFloat = 1
@@ -86,8 +87,9 @@ struct SpeedGraphView: View {
 
             Color.clear.contentShape(Rectangle()).frame(width: W, height: ruler)
                 .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("g")).onChanged {
+                    onInteract(true)
                     onScrub(min(max(Double($0.location.x / W), 0), 1))
-                })
+                }.onEnded { _ in onInteract(false) })
 
             ForEach(curve.keys) { k in
                 if k.id == selected {
@@ -104,13 +106,14 @@ struct SpeedGraphView: View {
                         .animation(.spring(response: 0.25, dampingFraction: 0.6), value: selected)
                 }
                 .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("g")).onChanged { g in
+                    onInteract(true)
                     if selected != k.id { selected = k.id; Haptic.tick() }
                     var (t, v) = unpx(g.location, W)
                     let near = abs(v) < 0.045
                     if near { v = 0 }
                     if near != snapped { snapped = near; if near { Haptic.tick() } }
                     curve.move(k.id, t: t, v: v)
-                })
+                }.onEnded { _ in onInteract(false) })
                 .onTapGesture(count: 2) { curve.remove(k.id); selected = nil; Haptic.thud() }
                 .position(px(k.t, k.v, W))
             }
@@ -124,9 +127,10 @@ struct SpeedGraphView: View {
         return Circle().fill(Color.orange).overlay(Circle().stroke(Color.black, lineWidth: 2))
             .frame(width: 14, height: 14).padding(14).contentShape(Circle())
             .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("g")).onChanged { g in
+                onInteract(true)
                 let (t, v) = unpx(g.location, W)
                 curve.setHandle(k.id, out: out, dt: t - k.t, dv: v - k.v)
-            })
+            }.onEnded { _ in onInteract(false) })
             .position(px(k.t + h.dt, k.v + h.dv, W))
     }
 }
