@@ -15,10 +15,11 @@ struct Piece: Identifiable, Equatable {
 /// Split, reverse and freeze edits. The speed graph still shapes playback speed along the source position inside every play piece.
 final class Timeline: ObservableObject {
     @Published var pieces: [Piece] = Timeline.initial()
+    @Published var selectedID: UUID?
     static func initial() -> [Piece] { [Piece(kind: .play, from: 0, to: 1)] }
 
     var isTrivial: Bool { pieces.count == 1 && pieces[0].kind == .play && pieces[0].from == 0 && pieces[0].to == 1 }
-    func reset() { pieces = Self.initial() }
+    func reset() { pieces = Self.initial(); selectedID = nil }
     func copy() -> Timeline { let t = Timeline(); t.pieces = pieces; return t }
 
     private func playIndex(at p: Double) -> Int? {
@@ -87,6 +88,52 @@ final class Timeline: ObservableObject {
         }
         return t
     }
+
+    struct Chip: Identifiable { let id: UUID; let text: String }
+    var chips: [Chip] {
+        zip(pieces, summaryChips).map { Chip(id: $0.id, text: $1) }
+    }
+
+    private var selectedIndex: Int? {
+        guard let s = selectedID else { return nil }
+        return pieces.firstIndex { $0.id == s }
+    }
+
+    /// Selection first, playhead second: these are what the editor buttons call.
+    func splitAction(at p: Double) { split(at: p); selectedID = nil }
+
+    func reverseSelected(orAt p: Double) {
+        if let i = selectedIndex, pieces[i].kind == .play {
+            let a = pieces[i].from
+            pieces[i].from = pieces[i].to
+            pieces[i].to = a
+            return
+        }
+        reverse(at: p)
+    }
+
+    func freezeAction(at p: Double) {
+        if let i = selectedIndex, pieces[i].kind == .freeze { pieces[i].seconds += 0.5; return }
+        freeze(at: p)
+        selectedID = pieces.first(where: { $0.kind == .freeze && abs($0.from - p) < 0.02 })?.id
+    }
+
+    func deleteSelected(orAt p: Double) {
+        if let i = selectedIndex {
+            if pieces[i].kind == .play && pieces.filter({ $0.kind == .play }).count <= 1 { return }
+            pieces.remove(at: i)
+            selectedID = nil
+            return
+        }
+        delete(at: p)
+    }
+
+    func adjustFreeze(by d: Double) {
+        guard let i = selectedIndex, pieces[i].kind == .freeze else { return }
+        pieces[i].seconds = max(0.1, pieces[i].seconds + d)
+    }
+
+    var selectedPiece: Piece? { selectedIndex.map { pieces[$0] } }
 
     var summaryChips: [String] {
         pieces.map { p in
