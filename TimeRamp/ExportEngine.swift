@@ -8,7 +8,7 @@ struct ExportOptions {
     var mode: Mode = .rife
     var quality: Quality = .balanced     // v4: network runs at full / 1/2 / 1/4 size, final warp always full size
     var useGPU = false                   // only honored in the GPU build
-    var outputFPS: Double = 0            // 0 = match source
+    var outputFPS: Double = 0            // 0 = match source, > 0 = fixed fps, < 0 = multiple of the source fps (-2 = 2x)
     var sceneCuts = true
     var cutSensitivity = 0.15            // mean luma delta that counts as a hard cut
     var dedupe = false                   // anime on 2s/3s: stretch interpolation across unique frames
@@ -171,19 +171,22 @@ enum Blender {
         guard let bo = CVPixelBufferGetBaseAddress(o), !bases.isEmpty else { return }
         let h = CVPixelBufferGetHeight(o), rowBytes = CVPixelBufferGetWidth(o) * 4, so = CVPixelBufferGetBytesPerRow(o)
         let n = bases.count
+        let inv = UInt32(65536 / n)
         DispatchQueue.concurrentPerform(iterations: h) { y in
             let po = bo.advanced(by: y * so).assumingMemoryBound(to: UInt8.self)
-            let rows = (0..<n).map { bases[$0].advanced(by: y * strides[$0]).assumingMemoryBound(to: UInt8.self) }
-            for x in 0..<rowBytes {
-                var sum = 0
-                for r in rows { sum += Int(r[x]) }
-                po[x] = UInt8(sum / n)
+            var acc = [UInt16](repeating: 0, count: rowBytes)
+            acc.withUnsafeMutableBufferPointer { a in
+                for k in 0..<n {
+                    let src = bases[k].advanced(by: y * strides[k]).assumingMemoryBound(to: UInt8.self)
+                    for x in 0..<rowBytes { a[x] &+= UInt16(src[x]) }
+                }
+                for x in 0..<rowBytes { po[x] = UInt8(truncatingIfNeeded: (UInt32(a[x]) * inv + 32768) >> 16) }
             }
         }
     }
 }
 
-/// Builds the output audio from the source PCM by following the same time map as the video, then feeds it to the writer.
+// Builds the output audio from the source PCM by following the same time map as the video, then feeds it to the writer.
 /// Reverse plays the samples backwards, freezes are silent, speed changes resample (pitch follows speed).
 private final class AudioFeeder {
     let input: AVAssetWriterInput
@@ -349,7 +352,7 @@ final class ExportJob: ObservableObject {
         guard analysis.frameCount > 1 else { throw ExportError(message: "Video has too few frames") }
 
         let srcFPS = Double(analysis.frameCount) / duration
-        let outFPS = opts.outputFPS > 0 ? opts.outputFPS : srcFPS
+        let outFPS = opts.outputFPS > 0 ? opts.outputFPS : (opts.outputFPS < 0 ? srcFPS * -opts.outputFPS : srcFPS)
         let mapper = SpeedCurveMapper(curve: curve, timeline: timeline, sourceDuration: duration, sourceFPS: srcFPS, outputFPS: outFPS)
         let total = mapper.outputFrameCount
         let shutter = opts.shutterAngle / 360
@@ -504,6 +507,9 @@ final class ExportJob: ObservableObject {
         guard writer.status == .completed else { throw writer.error ?? ExportError(message: "Export failed") }
         var summaryText = "\(aiFrames) AI frames, \(blendFrames) blended, \(heldFrames) original"
         if blurFrames > 0 { summaryText += ", \(blurFrames) motion-blurred" }
+        if aiFrames + blendFrames + blurFrames == 0 {
+            summaryText += " · Nothing needed synthesis (speed 1x, frame rate unchanged). Slow the graph, pick 2x/4x/60, or turn on De-duplicate for anime on 2s."
+        }
         summaryText += opts.includeAudio ? (audio != nil ? " · audio on" : " · no audio track") : " · audio off"
         if rifeFailed { summaryText += " · AI failed: \(rifeError)" }
         summaryText += note
