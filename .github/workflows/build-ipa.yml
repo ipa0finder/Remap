@@ -1,8 +1,15 @@
 name: build-ipa
-on: [push, workflow_dispatch]
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label. Change it only if macos-latest cannot get a machine (try macos-26, macos-15 or macos-26-intel)"
+        default: "macos-latest"
+        required: false
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Join split model files
