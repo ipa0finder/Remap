@@ -1,0 +1,46 @@
+# Fallback CI for when GitHub's macOS runners cannot be acquired. Untested. Codemagic: sign in with GitHub, add the Remap repo,
+# pick "codemagic.yaml" as the configuration, start a build of workflow "timeramp-ipa". The unsigned TimeRamp.ipa is the build artifact.
+workflows:
+  timeramp-ipa:
+    name: TimeRamp unsigned ipa
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: Join split model files
+        script: |
+          find Models -name '*.bin.001' | while read -r first; do
+            base="${first%.001}"
+            cat "$base".[0-9][0-9][0-9] > "$base"
+            rm -f "$base".[0-9][0-9][0-9]
+            ls -l "$base"
+          done
+      - name: Fetch ncnn (iOS, CPU build)
+        script: |
+          set -e
+          mkdir -p Frameworks && cd Frameworks
+          URL=$(curl -s https://api.github.com/repos/Tencent/ncnn/releases/latest | grep -o 'https://[^"]*ncnn-[0-9]*-ios\.zip' | head -1)
+          echo "ncnn zip: $URL"
+          test -n "$URL"
+          curl -L -o ncnn-ios.zip "$URL"
+          unzip -q ncnn-ios.zip -d ncnn_unz
+          find ncnn_unz -type d \( -name ncnn.framework -o -name openmp.framework \) -prune -exec cp -R {} . \;
+          test -d ncnn.framework && test -d openmp.framework
+          NET_H=$(find "$PWD" -name net.h | head -1)
+          test -n "$NET_H"
+          echo "NCNN_INC=$(dirname "$NET_H")" >> $CM_ENV
+          echo "NCNN_INC_PARENT=$(dirname "$(dirname "$NET_H")")" >> $CM_ENV
+      - name: Generate Xcode project
+        script: brew install xcodegen && xcodegen generate
+      - name: Build unsigned
+        script: |
+          set -o pipefail
+          xcodebuild -project TimeRamp.xcodeproj -scheme TimeRamp -configuration Release -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            HEADER_SEARCH_PATHS="$NCNN_INC $NCNN_INC_PARENT" build 2>&1 | tee build.log | tail -n 80
+          mkdir Payload && cp -R build/Build/Products/Release-iphoneos/TimeRamp.app Payload/
+          zip -qr TimeRamp.ipa Payload
+    artifacts:
+      - TimeRamp.ipa
+      - build.log
