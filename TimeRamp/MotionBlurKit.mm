@@ -52,12 +52,15 @@ inline void MotionBlurRGBA(const uint8_t* src, int w, int h, int stride,
                 continue;
             }
             if (mag > maxSmear) { const float k = maxSmear / mag; dx *= k; dy *= k; mag = maxSmear; }
-            const int n = std::min(32, std::max(3, (int)std::ceil(mag) + 1));
-            float acc[4] = {0.f, 0.f, 0.f, 0.f}, tmp[4];
+            // One sample every ~1.7 px of smear, nearest pixel: the average hides the stepping and this is several times faster than bilinear at 1 px spacing.
+            const int n = std::min(20, std::max(3, (int)std::ceil(mag * 0.6f) + 1));
+            float acc[4] = {0.f, 0.f, 0.f, 0.f};
             for (int i = 0; i < n; i++) {
                 const float s = s0 + (s1 - s0) * (float)i / (float)(n - 1);
-                SampleRGBA(src, w, h, stride, (float)x + s * dx, (float)y + s * dy, tmp);
-                for (int c = 0; c < 4; c++) acc[c] += tmp[c];
+                const int sx = std::min(std::max((int)((float)x + s * dx + 0.5f), 0), w - 1);
+                const int sy = std::min(std::max((int)((float)y + s * dy + 0.5f), 0), h - 1);
+                const uint8_t* sp = src + sy * stride + sx * 4;
+                acc[0] += sp[0]; acc[1] += sp[1]; acc[2] += sp[2]; acc[3] += sp[3];
             }
             for (int c = 0; c < 4; c++) o[c] = (uint8_t)(acc[c] / (float)n + 0.5f);
         }
