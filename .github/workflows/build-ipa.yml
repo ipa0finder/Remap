@@ -1,67 +1,94 @@
 name: build-ipa
+# Everything runs inside GitHub, nothing external.
+# GitHub's hosted macOS machines sometimes cannot be assigned ("The job was not acquired by Runner of type hosted",
+# "Internal server error. Correlation ID ..."). So the build is tried on several different macOS runner labels in turn.
+# A later attempt starts ONLY when the previous one never got a machine (its first step never ran).
+# If a build really started and failed (compile error), nothing else is tried: read the red "Build diagnostics" annotation.
 on:
   push:
   workflow_dispatch:
     inputs:
       runner:
-        description: "Runner label. Change it only if macos-latest cannot get a machine (try macos-26, macos-15 or macos-26-intel)"
-        default: "macos-latest"
+        description: "Optional: force the first attempt onto one label (macos-15, macos-26, macos-15-intel, macos-26-intel). Leave empty for the automatic order."
         required: false
+        default: ""
 jobs:
-  build:
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+  attempt1:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    outputs:
+      started: ${{ steps.mark.outputs.started }}
+    steps:
+      - id: mark
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-ipa
+
+  attempt2:
+    needs: [attempt1]
+    if: ${{ always() && needs.attempt1.result == 'failure' && needs.attempt1.outputs.started != 'true' }}
+    runs-on: macos-26
+    outputs:
+      started: ${{ steps.mark.outputs.started }}
+    steps:
+      - id: mark
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-ipa
+
+  attempt3:
+    needs: [attempt2]
+    if: ${{ always() && needs.attempt2.result == 'failure' && needs.attempt2.outputs.started != 'true' }}
+    runs-on: macos-15-intel
+    outputs:
+      started: ${{ steps.mark.outputs.started }}
+    steps:
+      - id: mark
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-ipa
+
+  attempt4:
+    needs: [attempt3]
+    if: ${{ always() && needs.attempt3.result == 'failure' && needs.attempt3.outputs.started != 'true' }}
+    runs-on: macos-26-intel
+    outputs:
+      started: ${{ steps.mark.outputs.started }}
+    steps:
+      - id: mark
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-ipa
+
+  pause1:
+    needs: [attempt4]
+    if: ${{ always() && needs.attempt4.result == 'failure' && needs.attempt4.outputs.started != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "No macOS machine was available on any label. Waiting 10 minutes, then trying again." && sleep 600
+
+  attempt5:
+    needs: [pause1]
+    if: ${{ always() && needs.pause1.result == 'success' }}
+    runs-on: macos-15
+    outputs:
+      started: ${{ steps.mark.outputs.started }}
+    steps:
+      - id: mark
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-ipa
+
+  pause2:
+    needs: [attempt5]
+    if: ${{ always() && needs.attempt5.result == 'failure' && needs.attempt5.outputs.started != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Still no macOS machine. Waiting 15 minutes, then one last try." && sleep 900
+
+  attempt6:
+    needs: [pause2]
+    if: ${{ always() && needs.pause2.result == 'success' }}
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
-      - name: Join split model files
-        run: |
-          find Models -name '*.bin.001' | while read -r first; do
-            base="${first%.001}"
-            cat "$base".[0-9][0-9][0-9] > "$base"
-            rm -f "$base".[0-9][0-9][0-9]
-            ls -l "$base"
-          done
-      - name: Fetch ncnn (iOS, CPU build)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p Frameworks && cd Frameworks
-          gh release download --repo Tencent/ncnn --pattern 'ncnn-*-ios.zip' --clobber
-          unzip -q ncnn-*-ios.zip -d ncnn_unz
-          find ncnn_unz -maxdepth 4 | head -60
-          find ncnn_unz -type d \( -name ncnn.framework -o -name openmp.framework \) -prune -exec cp -R {} . \;
-          test -d ncnn.framework && test -d openmp.framework
-          NET_H=$(find "$PWD" -name net.h | head -1)
-          test -n "$NET_H" || { echo "::error::net.h not found in ncnn zip"; exit 1; }
-          D=$(dirname "$NET_H")
-          echo "NCNN_INC=$D" >> "$GITHUB_ENV"
-          echo "NCNN_INC_PARENT=$(dirname "$D")" >> "$GITHUB_ENV"
-          echo "net.h at $NET_H"
-      - run: brew install xcodegen && xcodegen generate
-      - name: Build unsigned
-        run: |
-          set -o pipefail
-          xcodebuild -project TimeRamp.xcodeproj -scheme TimeRamp -configuration Release \
-            -sdk iphoneos -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            HEADER_SEARCH_PATHS="$NCNN_INC $NCNN_INC_PARENT" build 2>&1 | tee build.log || {
-              set +e
-              {
-                echo "== LINKER =="
-                grep -E -A14 -m1 "Undefined symbols|duplicate symbol" build.log | head -24
-                grep -E "^ld: |ld: (error|framework|library|building)" build.log | awk '!s[$0]++' | head -8
-                echo "== COMPILER =="
-                grep -E "error:" build.log | grep -v "linker command" | awk '!s[$0]++' | head -8
-                echo "== LOG TAIL =="
-                tail -n 25 build.log | cut -c1-220
-                echo "== FRAMEWORKS =="
-                for f in ncnn openmp; do lipo -info Frameworks/$f.framework/$f 2>&1 | head -2; done
-              } > diag.txt
-              echo "::error title=Build diagnostics::$(awk 'BEGIN{ORS="%0A"} {gsub(/%/,"%25"); print}' diag.txt)"
-              exit 1
-            }
-          mkdir Payload && cp -R build/Build/Products/Release-iphoneos/TimeRamp.app Payload/
-          zip -r TimeRamp.ipa Payload
-      - uses: actions/upload-artifact@v4
-        with:
-          name: TimeRamp-ipa
-          path: TimeRamp.ipa
+      - uses: ./.github/actions/build-ipa
