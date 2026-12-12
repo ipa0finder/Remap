@@ -1,6 +1,8 @@
+import Accelerate
 import AVFoundation
 import CoreVideo
 import Foundation
+import Vision
 
 struct ExportOptions {
     enum Mode: String, CaseIterable { case rife = "RIFE v4", anime = "RIFE anime", blend = "Frame blend" }
@@ -15,8 +17,11 @@ struct ExportOptions {
     var dupThreshold = 0.004
     var aiOnlyWhenSlow = true            // frames that already land on a new source frame use that frame, no synthesis
     var includeAudio = true              // audio follows the retiming: reversed, frozen (silent) and speed-changed like the video
-    var motionBlur = false               // averages source frames across the shutter on fast parts
-    var shutterAngle = 180.0             // degrees, 0...360
+    var motionBlur = false               // optical-flow blur: every pixel is smeared along its own motion
+    var shutterAngle = 180.0             // blur length, degrees 45...360 (360 = a full frame interval)
+    enum BlurDirection: String, CaseIterable { case backward = "Backward", centered = "Centered", forward = "Forward" }
+    var blurDirection: BlurDirection = .backward
+    var blurHD = false                   // slower, more accurate optical flow
 }
 
 private struct ExportError: LocalizedError {
@@ -45,6 +50,35 @@ private func copyPixels(_ src: CVPixelBuffer, _ dst: CVPixelBuffer) {
     let rows = CVPixelBufferGetHeight(dst), bytes = min(CVPixelBufferGetBytesPerRow(src), CVPixelBufferGetBytesPerRow(dst))
     let ss = CVPixelBufferGetBytesPerRow(src), ds = CVPixelBufferGetBytesPerRow(dst)
     for y in 0..<rows { memcpy(d + y * ds, s + y * ss, bytes) }
+}
+
+/// Small copies of frames for optical flow. Flow at 480 px costs a fraction of full-size flow and is plenty for a blur direction field;
+/// the blur kernel reads the flow at any resolution and scales the vectors back up.
+private final class Downscaler {
+    private let pool: CVPixelBufferPool?
+    let w: Int, h: Int
+    init(srcW: Int, srcH: Int, maxSide: Int) {
+        let k = min(1.0, Double(maxSide) / Double(max(srcW, srcH, 1)))
+        let ww = max(16, Int((Double(srcW) * k).rounded()))
+        let hh = max(16, Int((Double(srcH) * k).rounded()))
+        w = ww; h = hh
+        pool = makePool(ww, hh)
+    }
+    func scaled(_ src: CVPixelBuffer) -> CVPixelBuffer? {
+        guard let pool = pool else { return nil }
+        var made: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &made)
+        guard let dst = made else { return nil }
+        CVPixelBufferLockBaseAddress(src, .readOnly); CVPixelBufferLockBaseAddress(dst, [])
+        defer { CVPixelBufferUnlockBaseAddress(src, .readOnly); CVPixelBufferUnlockBaseAddress(dst, []) }
+        guard let sBase = CVPixelBufferGetBaseAddress(src), let dBase = CVPixelBufferGetBaseAddress(dst) else { return nil }
+        var sb = vImage_Buffer(data: sBase, height: vImagePixelCount(CVPixelBufferGetHeight(src)),
+                               width: vImagePixelCount(CVPixelBufferGetWidth(src)), rowBytes: CVPixelBufferGetBytesPerRow(src))
+        var db = vImage_Buffer(data: dBase, height: vImagePixelCount(h),
+                               width: vImagePixelCount(w), rowBytes: CVPixelBufferGetBytesPerRow(dst))
+        let err = vImageScale_ARGB8888(&sb, &db, nil, vImage_Flags(kvImageNoFlags))
+        return err == kvImageNoError ? dst : nil
+    }
 }
 
 /// Decodes the source once, in order, keeping only the frames the current plan needs (forward-only edits).
@@ -169,6 +203,18 @@ private final class RandomAccessFrames: FrameSource {
         }
         nextChunk = c + 1
         return dict
+    }
+}
+
+/// Apple Vision optical flow between two frames: a two-component float32 buffer (x, y pixel motion).
+enum VisionFlow {
+    static func flow(from a: CVPixelBuffer, to b: CVPixelBuffer, high: Bool) -> CVPixelBuffer? {
+        let request = VNGenerateOpticalFlowRequest(targetedCVPixelBuffer: b, options: [:])
+        request.computationAccuracy = high ? .high : .medium
+        request.outputPixelFormat = kCVPixelFormatType_TwoComponent32Float
+        let handler = VNImageRequestHandler(cvPixelBuffer: a, options: [:])
+        do { try handler.perform([request]) } catch { return nil }
+        return (request.results?.first as? VNPixelBufferObservation)?.pixelBuffer
     }
 }
 
@@ -415,8 +461,8 @@ final class ExportJob: ObservableObject {
             let s = mapper.sample(n)
             let p = analysis.plan(position: s.sourcePos, dedupe: opts.dedupe, sceneCuts: opts.sceneCuts)
             let st = abs(mapper.sample(n + 1).sourcePos - s.sourcePos)
-            if opts.motionBlur && st > 1.25 { blurNeeded += 1; countedPlan = nil; continue }
-            if !p.needsInterpolation || (opts.aiOnlyWhenSlow && st >= 1) { countedPlan = nil; continue }
+            if opts.motionBlur && st > 0.02 { blurNeeded += 1 }
+            if !p.needsInterpolation || (opts.aiOnlyWhenSlow && st >= 0.999) { countedPlan = nil; continue }
             if countedPlan != p { synthTotal += 1 }
             countedPlan = p
         }
@@ -447,7 +493,7 @@ final class ExportJob: ObservableObject {
 
         // Forward-only plain edits decode in one pass; reverse, freeze and motion blur need any-order access.
         let frames: FrameSource
-        if !timeline.isTrivial || blurNeeded > 0 {
+        if !timeline.isTrivial {
             frames = RandomAccessFrames(asset: asset, track: track, fps: srcFPS, total: analysis.frameCount, width: w, height: h)
         } else {
             frames = try SequentialFrames(asset: asset, track: track)
@@ -460,65 +506,100 @@ final class ExportJob: ObservableObject {
         var synthSeconds = 0.0
         var lastPlan: FramePlan?
         var lastBuf: CVPixelBuffer?
+        var blurSign: Float?
+        var blurAttempts = 0
+        var blurSeconds = 0.0
+        var flowKey: Int64 = -1
+        var flowBuf: CVPixelBuffer?
+        var scaledCache: [Int: CVPixelBuffer] = [:]
+        let scaler = Downscaler(srcW: w, srcH: h, maxSide: opts.blurHD ? 960 : 480)
+
+        func newOutBuffer() -> CVPixelBuffer? {
+            var dst: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, outPool, &dst)
+            return dst
+        }
+        func scaledFrame(_ idx: Int, _ buf: CVPixelBuffer) -> CVPixelBuffer {
+            if let hit = scaledCache[idx] { return hit }
+            let out = scaler.scaled(buf) ?? buf
+            scaledCache[idx] = out
+            if scaledCache.count > 6 {
+                let stale = scaledCache.keys.filter { abs($0 - idx) > 3 }
+                for k in stale { scaledCache[k] = nil }
+            }
+            return out
+        }
 
         for n in 0..<total {
             try checkCancel()
             let s = mapper.sample(n)
             var plan = analysis.plan(position: s.sourcePos, dedupe: opts.dedupe, sceneCuts: opts.sceneCuts)
-            // Source frames advanced per output frame (absolute: reverse counts too). >= 1 means every output frame lands on a new source frame.
-            let step = abs(mapper.sample(n + 1).sourcePos - s.sourcePos)
-            if plan.needsInterpolation && opts.aiOnlyWhenSlow && step >= 1 {
+            // Source frames advanced per output frame (absolute: reverse counts too). About 1 or more means every output frame lands on a new source frame.
+            let signedStep = mapper.sample(n + 1).sourcePos - s.sourcePos
+            let step = abs(signedStep)
+            if plan.needsInterpolation && opts.aiOnlyWhenSlow && step >= 0.999 {
                 let pick = plan.t < 0.5 ? plan.a : plan.b
                 plan = FramePlan(a: pick, b: pick, t: 0)
             }
 
-            var outBuf: CVPixelBuffer
-            if opts.motionBlur && step > 1.25 {
-                // Average source frames spread across the shutter window around this frame's position.
-                let k = min(8, max(2, Int((step * shutter).rounded(.up)) + 1))
-                var idxs: [Int] = []
-                for j in 0..<k {
-                    let p = s.sourcePos + (Double(j) / Double(k - 1) - 0.5) * step * shutter
-                    idxs.append(min(max(Int(p.rounded()), 0), analysis.frameCount - 1))
+            // Motion blur runs on EVERY moving frame (slow-mo, 1x, speed-ups, reverse), on top of whatever frame the plan produced.
+            // Its length follows the speed: step source frames per output frame x shutter.
+            let wantBlur = opts.motionBlur && step > 0.02
+            let dir = signedStep >= 0 ? 1 : -1
+            let c = min(max(Int(s.sourcePos.rounded()), 0), analysis.frameCount - 1)
+            let nb = min(max(c + dir, 0), analysis.frameCount - 1)
+            var need: [Int] = [plan.a, plan.b]
+            if wantBlur && c != nb { need.append(c); need.append(nb) }
+            let bufs = frames.frames(Array(Set(need)).sorted())
+
+            guard let fa = bufs[plan.a] else { throw ExportError(message: "Decode failed at frame \(plan.a)") }
+            var outBuf: CVPixelBuffer = fa
+            if plan.needsInterpolation, let lp = lastPlan, lp == plan, let lb = lastBuf {
+                outBuf = lb                       // same pair and time as the previous frame (freeze): reuse it
+                heldFrames += 1
+            } else if plan.needsInterpolation {
+                guard let fb = bufs[plan.b] else { throw ExportError(message: "Decode failed at frame \(plan.b)") }
+                guard let dstBuf = newOutBuffer() else { throw ExportError(message: "Could not allocate an output frame") }
+                var done = false
+                let synthStart = Date()
+                if let r = rife, !rifeFailed {
+                    r.pairKey = (Int64(plan.a) << 32) | Int64(plan.b)
+                    do { try r.interpolate(from: fa, to: fb, t: plan.t, output: dstBuf); done = true; aiFrames += 1 }
+                    catch { rifeFailed = true; rifeError = error.localizedDescription }
                 }
-                let got = frames.frames(Array(Set(idxs)))
-                let list = idxs.compactMap { got[$0] }
-                var dst: CVPixelBuffer?
-                CVPixelBufferPoolCreatePixelBuffer(nil, outPool, &dst)
-                guard let dstBuf = dst, !list.isEmpty else { throw ExportError(message: "Motion blur failed at frame \(n)") }
-                Blender.average(list, into: dstBuf)
+                if !done { Blender.blend(fa, fb, t: plan.t, into: dstBuf); blendFrames += 1 }
                 outBuf = dstBuf
-                blurFrames += 1
-                lastPlan = nil
+                synthDone += 1
+                synthSeconds += Date().timeIntervalSince(synthStart)
+                lastPlan = plan
+                lastBuf = dstBuf
             } else {
-                let bufs = frames.frames(plan.a == plan.b ? [plan.a] : [plan.a, plan.b])
-                guard let fa = bufs[plan.a] else { throw ExportError(message: "Decode failed at frame \(plan.a)") }
-                outBuf = fa
-                if plan.needsInterpolation, let lp = lastPlan, lp == plan, let lb = lastBuf {
-                    outBuf = lb                       // same pair and time as the previous frame (freeze): reuse it
-                    heldFrames += 1
-                } else if plan.needsInterpolation {
-                    guard let fb = bufs[plan.b] else { throw ExportError(message: "Decode failed at frame \(plan.b)") }
-                    var dst: CVPixelBuffer?
-                    CVPixelBufferPoolCreatePixelBuffer(nil, outPool, &dst)
-                    guard let dstBuf = dst else { throw ExportError(message: "Could not allocate an output frame") }
-                    var done = false
-                    let synthStart = Date()
-                    if let r = rife, !rifeFailed {
-                        r.pairKey = (Int64(plan.a) << 32) | Int64(plan.b)
-                        do { try r.interpolate(from: fa, to: fb, t: plan.t, output: dstBuf); done = true; aiFrames += 1 }
-                        catch { rifeFailed = true; rifeError = error.localizedDescription }
+                heldFrames += 1
+                lastPlan = nil
+            }
+
+            if wantBlur {
+                blurAttempts += 1
+                let blurStart = Date()
+                if c != nb, let fc = bufs[c], let fn = bufs[nb] {
+                    let key = (Int64(c) << 32) | Int64(nb)
+                    if key != flowKey {
+                        // New neighbour pair: one optical-flow pass on small copies. In slow-mo many output frames share a pair, so this runs once for all of them.
+                        flowKey = key
+                        let sa = scaledFrame(c, fc)
+                        let sb = scaledFrame(nb, fn)
+                        flowBuf = VisionFlow.flow(from: sa, to: sb, high: opts.blurHD)
+                        if blurSign == nil, let fl = flowBuf { blurSign = MotionBlurKit.flowSign(fromA: sa, b: sb, flow: fl) }
                     }
-                    if !done { Blender.blend(fa, fb, t: plan.t, into: dstBuf); blendFrames += 1 }
-                    outBuf = dstBuf
-                    synthDone += 1
-                    synthSeconds += Date().timeIntervalSince(synthStart)
-                    lastPlan = plan
-                    lastBuf = dstBuf
-                } else {
-                    heldFrames += 1
-                    lastPlan = nil
+                    if let fl = flowBuf, let blurred = newOutBuffer() {
+                        let range: (Float, Float) = opts.blurDirection == .backward ? (-1, 0) : (opts.blurDirection == .forward ? (0, 1) : (-0.5, 0.5))
+                        if MotionBlurKit.blur(outBuf, flow: fl, sign: blurSign ?? 1, span: Float(step * shutter), from: range.0, to: range.1, output: blurred) {
+                            outBuf = blurred
+                            blurFrames += 1
+                        }
+                    }
                 }
+                blurSeconds += Date().timeIntervalSince(blurStart)
             }
             while !input.isReadyForMoreMediaData {
                 try checkCancel()
@@ -531,10 +612,13 @@ final class ExportJob: ObservableObject {
 
             if n % 2 == 0 {
                 let frac = Double(n + 1) / Double(total)
-                let perFrame = synthDone > 0 ? synthSeconds / Double(synthDone) : 0
-                let eta = Int(perFrame * Double(max(synthTotal - synthDone, 0)))
-                let etaText = synthDone > 0 ? (eta >= 90 ? " · ~\(eta / 60) min left" : " · ~\(eta)s left") : ""
-                post(0.1 + 0.9 * frac, "Frame \(n + 1)/\(total) · \(synthDone)/\(synthTotal) synthesized\(etaText)\(note)\(rifeFailed ? " · RIFE failed, blending" : "")")
+                let perSynth = synthDone > 0 ? synthSeconds / Double(synthDone) : 0
+                let perBlur = blurAttempts > 0 ? blurSeconds / Double(blurAttempts) : 0
+                let eta = Int(perSynth * Double(max(synthTotal - synthDone, 0)) + perBlur * Double(max(blurNeeded - blurAttempts, 0)))
+                let haveRate = synthDone > 0 || blurAttempts > 0
+                let etaText = haveRate ? (eta >= 90 ? " · ~\(eta / 60) min left" : " · ~\(eta)s left") : ""
+                let blurText = opts.motionBlur ? " · \(blurAttempts)/\(blurNeeded) blurred" : ""
+                post(0.1 + 0.9 * frac, "Frame \(n + 1)/\(total) · \(synthDone)/\(synthTotal) synthesized\(blurText)\(etaText)\(note)\(rifeFailed ? " · RIFE failed, blending" : "")")
             }
         }
         input.markAsFinished()
@@ -544,7 +628,8 @@ final class ExportJob: ObservableObject {
         sem.wait()
         guard writer.status == .completed else { throw writer.error ?? ExportError(message: "Export failed") }
         var summaryText = "\(aiFrames) AI frames, \(blendFrames) blended, \(heldFrames) original"
-        if blurFrames > 0 { summaryText += ", \(blurFrames) motion-blurred" }
+        if opts.motionBlur { summaryText += " · motion blur on \(blurFrames) frames (applied on top)" }
+        if opts.motionBlur && blurFrames == 0 { summaryText += " · blur did not run: no motion found or optical flow failed" }
         if aiFrames + blendFrames + blurFrames == 0 {
             summaryText += " · Nothing needed synthesis (speed 1x, frame rate unchanged). Slow the graph, pick 2x/4x/60, or turn on De-duplicate for anime on 2s."
         }
