@@ -4,11 +4,14 @@ import SwiftUI
 /// (x1, y1) and (x2, y2) are the two handles; the curve runs from (0, 0) to (1, 1).
 struct Ease: Equatable {
     var x1: Double, y1: Double, x2: Double, y2: Double
-    static let linear = Ease(x1: 0.17, y1: 0.17, x2: 0.83, y2: 0.83)
+    var wave: Int = 0          // 0 = cubic bezier (draggable handles), 1 = bounce, 2 = elastic (fixed shapes)
+    static let linear = Ease(x1: 0.33, y1: 0.33, x2: 0.67, y2: 0.67)
 
-    /// y at time x (solves the bezier's x(t) = x by bisection).
+    /// y at time x (solves the bezier's x(t) = x by bisection). y may leave 0...1 (anticipation / overshoot).
     func eval(_ x: Double) -> Double {
         let xx = min(max(x, 0), 1)
+        if wave == 1 { return Ease.bounceOut(xx) }
+        if wave == 2 { return Ease.elasticOut(xx) }
         var lo = 0.0, hi = 1.0
         for _ in 0..<32 {
             let t = (lo + hi) / 2
@@ -19,6 +22,19 @@ struct Ease: Equatable {
     private func bez(_ t: Double, _ a: Double, _ b: Double) -> Double {
         let m = 1 - t
         return 3 * m * m * t * a + 3 * m * t * t * b + t * t * t
+    }
+    static func bounceOut(_ x: Double) -> Double {
+        let n1 = 7.5625, d1 = 2.75
+        if x < 1 / d1 { return n1 * x * x }
+        if x < 2 / d1 { let u = x - 1.5 / d1; return n1 * u * u + 0.75 }
+        if x < 2.5 / d1 { let u = x - 2.25 / d1; return n1 * u * u + 0.9375 }
+        let u = x - 2.625 / d1
+        return n1 * u * u + 0.984375
+    }
+    static func elasticOut(_ x: Double) -> Double {
+        if x <= 0 { return 0 }
+        if x >= 1 { return 1 }
+        return pow(2, -10 * x) * sin((x * 10 - 0.75) * (2 * Double.pi / 3)) + 1
     }
 }
 
@@ -39,10 +55,37 @@ struct Piece: Identifiable, Equatable {
 final class Timeline: ObservableObject {
     @Published var pieces: [Piece] = Timeline.initial()
     @Published var selectedID: UUID?
+    @Published private(set) var undoCount = 0
+    @Published private(set) var redoCount = 0
+    private var past: [[Piece]] = []
+    private var future: [[Piece]] = []
     static func initial() -> [Piece] { [Piece(kind: .play, from: 0, to: 1)] }
 
     var isTrivial: Bool { pieces.count == 1 && pieces[0].kind == .play && pieces[0].from == 0 && pieces[0].to == 1 && pieces[0].ease == nil }
-    func reset() { pieces = Self.initial(); selectedID = nil }
+    func reset() { pieces = Self.initial(); selectedID = nil; past = []; future = []; undoCount = 0; redoCount = 0 }
+
+    // Undo / redo of piece edits.
+    private func push(_ before: [Piece]) {
+        if past.last == before { return }
+        past.append(before)
+        if past.count > 60 { past.removeFirst() }
+        future.removeAll()
+        undoCount = past.count; redoCount = 0
+    }
+    /// Call right before a change that is made piece by piece (a handle drag, a preset tap).
+    func checkpoint() { push(pieces) }
+    /// Runs a change and records it for undo only if it really changed something.
+    func edit(_ body: () -> Void) { let before = pieces; body(); if pieces != before { push(before) } }
+    func undo() {
+        guard let last = past.popLast() else { return }
+        future.append(pieces); pieces = last; selectedID = nil
+        undoCount = past.count; redoCount = future.count
+    }
+    func redo() {
+        guard let next = future.popLast() else { return }
+        past.append(pieces); pieces = next; selectedID = nil
+        undoCount = past.count; redoCount = future.count
+    }
     func copy() -> Timeline { let t = Timeline(); t.pieces = pieces; return t }
 
     func playIndex(at p: Double) -> Int? {
@@ -96,23 +139,30 @@ final class Timeline: ObservableObject {
         pieces.remove(at: i)
     }
 
-    /// Quick output length for the UI (the exporter uses SpeedCurveMapper, which is finer).
-    func outputDuration(curve: SpeedCurve, source: Double) -> Double {
-        var t = 0.0
+    /// Output length of every piece in seconds (the exporter uses SpeedCurveMapper, which is finer).
+    func pieceSeconds(curve: SpeedCurve, source: Double) -> [Double] {
+        var res: [Double] = []
         for p in pieces {
             switch p.kind {
-            case .freeze: t += p.seconds
+            case .freeze: res.append(p.seconds)
             case .play:
-                guard p.span > 0 else { continue }
-                if p.ease != nil { t += p.seconds > 0 ? p.seconds : source * p.span; continue }
+                guard p.span > 0 else { res.append(0); continue }
+                if p.ease != nil { res.append(p.seconds > 0 ? p.seconds : source * p.span); continue }
+                var t = 0.0
                 let n = 200
                 for k in 0..<n {
                     let u = p.from + (p.to - p.from) * (Double(k) + 0.5) / Double(n)
                     t += source * p.span / Double(n) / curve.speed(at: u)
                 }
+                res.append(t)
             }
         }
-        return t
+        return res
+    }
+
+    /// Quick output length for the UI.
+    func outputDuration(curve: SpeedCurve, source: Double) -> Double {
+        pieceSeconds(curve: curve, source: source).reduce(0, +)
     }
 
     struct Chip: Identifiable { let id: UUID; let text: String }
@@ -126,9 +176,10 @@ final class Timeline: ObservableObject {
     }
 
     /// Selection first, playhead second: these are what the editor buttons call.
-    func splitAction(at p: Double) { split(at: p); selectedID = nil }
+    func splitAction(at p: Double) { edit { split(at: p); selectedID = nil } }
 
-    func reverseSelected(orAt p: Double) {
+    func reverseSelected(orAt p: Double) { edit { reverseSelectedNow(orAt: p) } }
+    private func reverseSelectedNow(orAt p: Double) {
         if let i = selectedIndex, pieces[i].kind == .play {
             let a = pieces[i].from
             pieces[i].from = pieces[i].to
@@ -138,13 +189,15 @@ final class Timeline: ObservableObject {
         reverse(at: p)
     }
 
-    func freezeAction(at p: Double) {
+    func freezeAction(at p: Double) { edit { freezeActionNow(at: p) } }
+    private func freezeActionNow(at p: Double) {
         if let i = selectedIndex, pieces[i].kind == .freeze { pieces[i].seconds += 0.5; return }
         freeze(at: p)
         selectedID = pieces.first(where: { $0.kind == .freeze && abs($0.from - p) < 0.02 })?.id
     }
 
-    func deleteSelected(orAt p: Double) {
+    func deleteSelected(orAt p: Double) { edit { deleteSelectedNow(orAt: p) } }
+    private func deleteSelectedNow(orAt p: Double) {
         if let i = selectedIndex {
             if pieces[i].kind == .play && pieces.filter({ $0.kind == .play }).count <= 1 { return }
             pieces.remove(at: i)
@@ -156,6 +209,7 @@ final class Timeline: ObservableObject {
 
     func adjustFreeze(by d: Double) {
         guard let i = selectedIndex, pieces[i].kind == .freeze else { return }
+        checkpoint()
         pieces[i].seconds = max(0.1, pieces[i].seconds + d)
     }
 
