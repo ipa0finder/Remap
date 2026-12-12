@@ -9,6 +9,7 @@ struct SpeedEditorView: View {
     @State private var preset = 0
     @State private var showExport = false
     @State private var graphBusy = false
+    @State private var editMode = 0      // 0 = curve (value graph), 1 = speed graph
 
     private let presets: [(String, [(Double, Double)])] = [
         ("Normal", [(0, 0), (1, 0)]),
@@ -49,35 +50,44 @@ struct SpeedEditorView: View {
                                 }.foregroundColor(.white.opacity(0.4))
                             }
                         }
-                        .frame(height: 220).background(Theme.card)
+                        .frame(height: editMode == 0 ? 140 : 220).background(Theme.card)
                         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
 
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(String(format: "%.2f×", curve.speed(at: player.progress)))
-                                .font(.system(size: 38, weight: .heavy, design: .rounded)).monospacedDigit()
-                                .foregroundStyle(Theme.grad)
-                                .contentTransition(.numericText())
-                                .animation(.easeOut(duration: 0.12), value: Int(curve.speed(at: player.progress) * 100))
-                            Spacer()
-                            Text(String(format: "%.1fs → %.1fs", src, timeline.outputDuration(curve: curve, source: src)))
-                                .font(.system(size: 13, weight: .semibold, design: .rounded)).foregroundColor(.white.opacity(0.5))
+                        if editMode == 1 {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(String(format: "%.2f×", player.speedNow))
+                                    .font(.system(size: 38, weight: .heavy, design: .rounded)).monospacedDigit()
+                                    .foregroundStyle(Theme.grad)
+                                    .contentTransition(.numericText())
+                                    .animation(.easeOut(duration: 0.12), value: Int(player.speedNow * 100))
+                                Spacer()
+                                Text(String(format: "%.1fs → %.1fs", src, timeline.outputDuration(curve: curve, source: src)))
+                                    .font(.system(size: 13, weight: .semibold, design: .rounded)).foregroundColor(.white.opacity(0.5))
+                            }
+
+                            SegmentedChips(options: [("Curve", 0), ("Speed", 1)], selection: $editMode)
                         }
+                        if editMode == 0 {
+                            CurveEditorView(onInteract: { graphBusy = $0 }, onBack: { editMode = 1 })
+                                .padding(.horizontal, -16)
+                        } else {
+                            SpeedGraphView(curve: curve, progress: $player.progress, selected: $selected, onScrub: { player.seek($0) }, onInteract: { graphBusy = $0 })
 
-                        SpeedGraphView(curve: curve, progress: $player.progress, selected: $selected, onScrub: { player.seek($0) }, onInteract: { graphBusy = $0 })
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(Array(presets.enumerated()), id: \.offset) { i, p in
-                                    Button {
-                                        Haptic.tick(); preset = i; selected = nil; curve.preset(p.1)
-                                    } label: {
-                                        Text(p.0).font(.system(size: 14, weight: .semibold, design: .rounded))
-                                            .padding(.horizontal, 16).padding(.vertical, 9)
-                                            .background(preset == i ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.white.opacity(0.09)), in: Capsule())
-                                            .foregroundColor(.white)
-                                    }.buttonStyle(PressStyle())
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(Array(presets.enumerated()), id: \.offset) { i, p in
+                                        Button {
+                                            Haptic.tick(); preset = i; selected = nil; curve.preset(p.1)
+                                        } label: {
+                                            Text(p.0).font(.system(size: 14, weight: .semibold, design: .rounded))
+                                                .padding(.horizontal, 16).padding(.vertical, 9)
+                                                .background(preset == i ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.white.opacity(0.09)), in: Capsule())
+                                                .foregroundColor(.white)
+                                        }.buttonStyle(PressStyle())
+                                    }
                                 }
                             }
+
                         }
 
                         HStack(spacing: 8) {
