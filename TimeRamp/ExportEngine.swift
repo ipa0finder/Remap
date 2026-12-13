@@ -5,7 +5,7 @@ import Foundation
 import Vision
 
 struct ExportOptions {
-    enum Mode: String, CaseIterable { case rife = "RIFE v4", anime = "RIFE anime", blend = "Frame blend" }
+    enum Mode: String, CaseIterable { case rife = "RIFE v4", anime = "RIFE anime", flow = "Optical flow", blend = "Frame blend" }
     enum Quality: String, CaseIterable { case max = "Max", balanced = "Balanced", fast = "Fast" }
     var mode: Mode = .rife
     var quality: Quality = .balanced     // v4: network runs at full / 1/2 / 1/4 size, final warp always full size
@@ -441,7 +441,7 @@ final class ExportJob: ObservableObject {
 
         var rife: RIFEInterpolator?
         var note = ""
-        if opts.mode != .blend {
+        if opts.mode == .rife || opts.mode == .anime {
             // Models are found by content anywhere under Models/, so folder layout does not matter.
             let dir = Bundle.main.resourceURL!.appendingPathComponent("Models").path
             do {
@@ -508,6 +508,11 @@ final class ExportJob: ObservableObject {
         var lastBuf: CVPixelBuffer?
         var blurSign: Float?
         var blurAttempts = 0
+        var flowFrames = 0
+        var ipKey: Int64 = -1
+        var ipAB: CVPixelBuffer?
+        var ipBA: CVPixelBuffer?
+        var ipSign: Float = 1
         var blurSeconds = 0.0
         var flowKey: Int64 = -1
         var flowBuf: CVPixelBuffer?
@@ -567,6 +572,23 @@ final class ExportJob: ObservableObject {
                     do { try r.interpolate(from: fa, to: fb, t: plan.t, output: dstBuf); done = true; aiFrames += 1 }
                     catch { rifeFailed = true; rifeError = error.localizedDescription }
                 }
+                if !done && opts.mode == .flow {
+                    // Pure optical-flow interpolation: flow A->B and B->A once per source pair (small copies), then warp both neighbours.
+                    let key = (Int64(plan.a) << 32) | Int64(plan.b)
+                    if key != ipKey {
+                        ipKey = key
+                        let sa = scaledFrame(plan.a, fa)
+                        let sb = scaledFrame(plan.b, fb)
+                        ipAB = VisionFlow.flow(from: sa, to: sb, high: opts.blurHD)
+                        ipBA = VisionFlow.flow(from: sb, to: sa, high: opts.blurHD)
+                        if let f = ipAB { ipSign = MotionBlurKit.flowSign(fromA: sa, b: sb, flow: f) }
+                    }
+                    if let f1 = ipAB, let f2 = ipBA,
+                       MotionBlurKit.interpolate(fa, b: fb, flowAB: f1, flowBA: f2, sign: ipSign, t: Float(plan.t), output: dstBuf) {
+                        done = true
+                        flowFrames += 1
+                    }
+                }
                 if !done { Blender.blend(fa, fb, t: plan.t, into: dstBuf); blendFrames += 1 }
                 outBuf = dstBuf
                 synthDone += 1
@@ -581,7 +603,9 @@ final class ExportJob: ObservableObject {
             if wantBlur {
                 blurAttempts += 1
                 let blurStart = Date()
-                if c != nb, let fc = bufs[c], let fn = bufs[nb] {
+                // Never smear across a hard cut: the two frames are unrelated shots, so any flow between them is nonsense.
+                let crossesCut = opts.sceneCuts && analysis.isCut[max(c, nb)]
+                if c != nb, !crossesCut, let fc = bufs[c], let fn = bufs[nb] {
                     let key = (Int64(c) << 32) | Int64(nb)
                     if key != flowKey {
                         // New neighbour pair: one optical-flow pass on small copies. In slow-mo many output frames share a pair, so this runs once for all of them.
@@ -627,10 +651,10 @@ final class ExportJob: ObservableObject {
         writer.finishWriting { sem.signal() }
         sem.wait()
         guard writer.status == .completed else { throw writer.error ?? ExportError(message: "Export failed") }
-        var summaryText = "\(aiFrames) AI frames, \(blendFrames) blended, \(heldFrames) original"
+        var summaryText = "\(aiFrames) AI frames, \(flowFrames) optical-flow frames, \(blendFrames) blended, \(heldFrames) original"
         if opts.motionBlur { summaryText += " · motion blur on \(blurFrames) frames (applied on top)" }
         if opts.motionBlur && blurFrames == 0 { summaryText += " · blur did not run: no motion found or optical flow failed" }
-        if aiFrames + blendFrames + blurFrames == 0 {
+        if aiFrames + flowFrames + blendFrames + blurFrames == 0 {
             summaryText += " · Nothing needed synthesis (speed 1x, frame rate unchanged). Slow the graph, pick 2x/4x/60, or turn on De-duplicate for anime on 2s."
         }
         summaryText += opts.includeAudio ? (audio != nil ? " · audio on" : " · no audio track") : " · audio off"
