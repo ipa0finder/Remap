@@ -31,7 +31,7 @@ struct SpeedEditorView: View {
             Color.black.ignoresSafeArea()
             // Header and transport stay pinned; everything between scrolls, so extra rows can never push the Export button off screen.
             VStack(spacing: 0) {
-                header.padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 8)
+                header.padding(.horizontal, 10).padding(.top, 2).padding(.bottom, 6)
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 14) {
                         previewCard
@@ -43,7 +43,7 @@ struct SpeedEditorView: View {
                 }
                 .scrollDisabled(graphBusy)
 
-                controls.padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 10)
+                controls.padding(.horizontal, 6).padding(.top, 4).padding(.bottom, 6)
             }
         }
         .onChange(of: curve.keys) { _ in player.invalidate() }
@@ -63,9 +63,10 @@ struct SpeedEditorView: View {
             }
             previewStatus
         }
-        .frame(height: editMode == 0 ? 130 : 220)
+        .frame(height: editMode == 0 ? 210 : 220)
         .background(Theme.card)
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: editMode == 0 ? 0 : 24, style: .continuous))
+        .padding(.horizontal, editMode == 0 ? -16 : 0)
     }
 
     @ViewBuilder private var previewStatus: some View {
@@ -85,6 +86,7 @@ struct SpeedEditorView: View {
     @ViewBuilder private var modeContent: some View {
         if editMode == 0 {
             CurveEditorView(onInteract: { graphBusy = $0 }, onBack: { editMode = 1 })
+                .padding(.horizontal, -16).padding(.top, -14)
         } else {
             speedSection
         }
@@ -127,9 +129,9 @@ struct SpeedEditorView: View {
         return Button {
             Haptic.tick(); preset = i; selected = nil; curve.preset(keys)
         } label: {
-            Text(name).font(.system(size: 14, weight: .semibold, design: .rounded))
-                .padding(.horizontal, 16).padding(.vertical, 9)
-                .background(fill, in: Capsule())
+            Text(name).font(.system(size: 13, weight: .semibold))
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(fill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .foregroundColor(.white)
         }.buttonStyle(PressStyle())
     }
@@ -183,10 +185,10 @@ struct SpeedEditorView: View {
                 }
             }
         } label: {
-            Text(c.text).font(.system(size: 12, weight: .semibold, design: .rounded))
+            Text(c.text).font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.white)
-                .padding(.horizontal, 12).padding(.vertical, 7)
-                .background(fill, in: Capsule())
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(fill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }.buttonStyle(PressStyle())
     }
 
@@ -194,48 +196,56 @@ struct SpeedEditorView: View {
         HStack {
             roundButton("chevron.down", action: onClose)
             Spacer()
-            Text("Time Remap").font(.system(size: 18, weight: .bold, design: .rounded))
+            Text("Time Remap").font(.system(size: 16, weight: .bold))
             Spacer()
             Button { player.pause(); Haptic.tap(); showExport = true } label: {
-                Text("Export").font(.system(size: 14, weight: .bold, design: .rounded)).foregroundColor(.white)
-                    .padding(.horizontal, 16).padding(.vertical, 9)
-                    .background(player.hasVideo ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.white.opacity(0.09)), in: Capsule())
+                Text("Export").font(.system(size: 13, weight: .bold)).foregroundColor(.white)
+                    .padding(.horizontal, 14).frame(height: 32)
+                    .background(player.hasVideo ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.white.opacity(0.09)), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }.buttonStyle(PressStyle()).disabled(!player.hasVideo).opacity(player.hasVideo ? 1 : 0.4)
         }
     }
 
     var controls: some View {
-        HStack(spacing: 24) {
-            roundButton("arrow.counterclockwise") { Haptic.tap(); preset = 0; selected = nil; curve.reset(); timeline.reset() }
-            roundButton("minus.diamond", enabled: canDelete) {
+        HStack(spacing: 0) {
+            toolButton("arrow.counterclockwise") { Haptic.tap(); preset = 0; selected = nil; curve.reset(); timeline.reset() }
+            toolButton("minus.diamond", enabled: canDelete) {
                 if let s = selected { curve.remove(s); selected = nil; Haptic.thud() }
             }
             Button { Haptic.thud(); player.toggle() } label: {
                 Image(systemName: player.playing ? "pause.fill" : "play.fill")
-                    .font(.system(size: 26, weight: .bold)).foregroundColor(.white)
-                    .frame(width: 68, height: 68).background(Theme.grad, in: Circle())
-                    .shadow(color: Theme.blue.opacity(0.5), radius: 14, y: 6)
-            }.buttonStyle(PressStyle())
-            roundButton("plus.diamond") { if let id = curve.add(at: player.progress) { selected = id; Haptic.thud() } else { Haptic.tick() } }
-            roundButton("scope") { selected = nil; Haptic.tick() }
+                    .font(.system(size: 16, weight: .bold)).foregroundColor(.white)
+                    .frame(width: 58, height: 32)
+                    .background(Theme.grad, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(PressStyle()).frame(maxWidth: .infinity)
+            toolButton("plus.diamond") { if let id = curve.add(at: player.progress) { selected = id; Haptic.thud() } else { Haptic.tick() } }
+            toolButton("scope") { selected = nil; Haptic.tick() }
         }
+    }
+
+    func toolButton(_ name: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: name).font(.system(size: 18, weight: .regular)).foregroundColor(.white)
+                .frame(maxWidth: .infinity).frame(height: 32)
+        }.buttonStyle(PressStyle()).opacity(enabled ? 1 : 0.35).disabled(!enabled)
     }
 
     func actionChip(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
         Button { Haptic.tap(); action() } label: {
             HStack(spacing: 5) {
-                Image(systemName: icon).font(.system(size: 12, weight: .semibold))
-                Text(title).font(.system(size: 13, weight: .semibold, design: .rounded))
+                Image(systemName: icon).font(.system(size: 11, weight: .semibold))
+                Text(title).font(.system(size: 12, weight: .semibold))
             }
-            .foregroundColor(.white).frame(maxWidth: .infinity).padding(.vertical, 10)
-            .background(Color.white.opacity(0.09), in: Capsule())
+            .foregroundColor(.white).frame(maxWidth: .infinity).padding(.vertical, 8)
+            .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }.buttonStyle(PressStyle())
     }
 
     func roundButton(_ name: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: name).font(.system(size: 17, weight: .semibold)).foregroundColor(.white)
-                .frame(width: 44, height: 44).background(Color.white.opacity(0.09), in: Circle())
+            Image(systemName: name).font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
+                .frame(width: 34, height: 32).background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }.buttonStyle(PressStyle()).opacity(enabled ? 1 : 0.35).disabled(!enabled)
     }
 }
