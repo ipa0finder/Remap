@@ -11,6 +11,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// span = how many source frames of motion the shutter covers; the smear runs from s0 to s1 (in units of span) along the vector.
 + (BOOL)blur:(CVPixelBufferRef)src flow:(CVPixelBufferRef)flow sign:(float)sign span:(float)span
         from:(float)s0 to:(float)s1 output:(CVPixelBufferRef)output;
+/// Flow-based in-between frame (Flowframes' optical-flow mode): a and b are 32BGRA of the same size, flowAB is Vision flow a->b and
+/// flowBA is b->a (float32 pairs, any size, same sign convention). t is the position between a and b (0...1).
+/// Each pixel is pulled from both neighbours along the flow; where the two disagree (occlusion, bad flow) the nearer frame wins.
++ (BOOL)interpolate:(CVPixelBufferRef)a b:(CVPixelBufferRef)b flowAB:(CVPixelBufferRef)flowAB flowBA:(CVPixelBufferRef)flowBA
+               sign:(float)sign t:(float)t output:(CVPixelBufferRef)output;
 @end
 
 NS_ASSUME_NONNULL_END
