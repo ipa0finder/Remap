@@ -62,6 +62,19 @@ struct SpeedEditorView: View {
                 Image(decorative: img, scale: 1).resizable().scaledToFit()
             }
             previewStatus
+            if player.hasVideo {
+                // Playback is a fast preview of the timing only. RIFE / optical-flow frames and motion blur are rendered at export.
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Text("Preview: timing only. RIFE, flow and blur render on export")
+                            .font(.system(size: 9, weight: .semibold)).foregroundColor(Color.white.opacity(0.75))
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .background(Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                }.padding(6)
+            }
         }
         .frame(height: editMode == 0 ? 210 : 220)
         .background(Theme.card)
