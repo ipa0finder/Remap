@@ -31,6 +31,7 @@ struct ExportSheet: View {
             VStack(alignment: .leading, spacing: 16) {
                 label("Frame synthesis")
                 SegmentedChips(options: ExportOptions.Mode.allCases.map { ($0.rawValue, $0) }, selection: $opts.mode)
+                Text("RIFE: AI frames, best for clean motion and anime on 2s. Optical flow: no AI, in-between frames are warped along the motion (Flowframes' flow mode, Twixtor style). Frame blend: plain cross-fade.").font(.footnote).opacity(0.5)
                 label("Output frame rate")
                 SegmentedChips(options: [("Source", 0.0), ("2×", -2.0), ("4×", -4.0), ("30", 30.0), ("60", 60.0), ("120", 120.0)], selection: $opts.outputFPS)
                 Text("2× and 4× multiply the source frame rate. At Source with 1× speed there is nothing to synthesize.").font(.footnote).opacity(0.5)
@@ -50,12 +51,15 @@ struct ExportSheet: View {
                 toggle("De-duplicate frames", $opts.dedupe, "For anime on 2s/3s: interpolate across unique frames")
                 toggle("Skip AI when speeding up", $opts.aiOnlyWhenSlow, "Fast parts use the nearest source frame. Raising the frame rate still uses AI.")
                 toggle("Include audio", $opts.includeAudio, "Follows the edit: reversed, silent on freezes, pitch follows speed.")
-                toggle("Motion blur", $opts.motionBlur, "Blends source frames across the shutter on fast parts.")
+                toggle("Motion blur", $opts.motionBlur, "Optical-flow blur: each pixel is smeared along its own motion, like Node Video's Motion Blur.")
                 if opts.motionBlur {
                     HStack {
-                        Text("Shutter \(Int(opts.shutterAngle))°").font(.footnote).opacity(0.6)
+                        Text("Length \(Int(opts.shutterAngle))°").font(.footnote).opacity(0.6)
                         Slider(value: $opts.shutterAngle, in: 45...360, step: 15).tint(Theme.cyan)
                     }
+                    label("Direction")
+                    SegmentedChips(options: ExportOptions.BlurDirection.allCases.map { ($0.rawValue, $0) }, selection: $opts.blurDirection)
+                    toggle("HD flow (slower)", $opts.blurHD, "More accurate motion vectors, fewer smeared edges.")
                 }
                 Button {
                     guard let url = player.url else { return }
@@ -126,6 +130,7 @@ struct SegmentedChips<T: Hashable>: View {
                     Text(option.0)
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .foregroundColor(.white)
+                        .lineLimit(1).minimumScaleFactor(0.7)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 11)
                         .background(selection == option.1 ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.white.opacity(0.09)), in: Capsule())
