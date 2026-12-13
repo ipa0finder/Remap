@@ -185,6 +185,7 @@ struct CurveEditorView: View {
     private let cell: CGFloat = 34          // height of every row and the square buttons
     @State private var dragging = false
     @State private var showPremade = false
+    @State private var linkHandles = true
 
     private var index: Int? { timeline.targetIndex(at: player.progress) }
     private var piece: Piece? { index.map { timeline.pieces[$0] } }
@@ -445,6 +446,7 @@ struct CurveEditorView: View {
                 let e = ease
                 setWhole(Ease(x1: 1 - e.x2, y1: 1 - e.y2, x2: 1 - e.x1, y2: 1 - e.y1, wave: e.wave))
             }
+            Toggle("Link handles across keyframes", isOn: $linkHandles)
             Button("Use the Speed graph instead") {
                 if let i = index { timeline.checkpoint(); timeline.setEase(at: i, nil, defaultSeconds: 0) }
             }
@@ -452,6 +454,34 @@ struct CurveEditorView: View {
             Image(systemName: "line.3.horizontal").font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
                 .frame(width: 30, height: 28)
         }
+    }
+
+    /// After Effects style continuous tangents. Two pieces share a keyframe; dragging the handle that touches it changes the speed through
+    /// that keyframe, so the neighbour's matching handle is moved to keep the speed equal on both sides (no kink in the ramp).
+    /// Speed through a keyframe = (source distance / seconds) x handle slope. Turn it off in the menu to break the tangents.
+    private func linkNeighbour(_ i: Int, _ which: Int) {
+        let ps = timeline.pieces
+        let j = which == 2 ? i + 1 : i - 1
+        guard j >= 0, j < ps.count, i < ps.count, ps[i].kind == .play, ps[j].kind == .play,
+              let ei = ps[i].ease, let ej = ps[j].ease, ei.wave == 0, ej.wave == 0 else { return }
+        let di = ps[i].to - ps[i].from
+        let dj = ps[j].to - ps[j].from
+        let ti = max(ps[i].seconds, 0.05)
+        let tj = max(ps[j].seconds, 0.05)
+        guard abs(di) > 0.0001, abs(dj) > 0.0001 else { return }
+        var n = ej
+        if which == 2 {
+            // speed leaving piece i must equal the speed piece j starts with
+            guard ei.x2 < 0.98 else { return }
+            let v = di / ti * (1 - ei.y2) / (1 - ei.x2)
+            n.y1 = min(max(ej.x1 * v * tj / dj, yLo), yHi)
+        } else {
+            // piece i is the later piece: the earlier piece j must end with the speed piece i starts with
+            guard ei.x1 > 0.02, ej.x2 < 0.98 else { return }
+            let v = di / ti * ei.y1 / ei.x1
+            n.y2 = min(max(1 - (1 - ej.x2) * v * tj / dj, yLo), yHi)
+        }
+        timeline.setEase(at: j, n, defaultSeconds: ps[j].seconds)
     }
 
     private func setWhole(_ e: Ease) {
@@ -478,6 +508,7 @@ struct CurveEditorView: View {
                     var n = piece?.ease ?? Ease.linear
                     if which == 1 { n.x1 = x; n.y1 = y } else { n.x2 = x; n.y2 = y }
                     timeline.setEase(at: idx, n, defaultSeconds: sourceSeconds)
+                    if linkHandles { linkNeighbour(idx, which) }
                 }
                 .onEnded { _ in dragging = false; onInteract(false) })
             .position(x: g.X(hx), y: g.Y(hy))
