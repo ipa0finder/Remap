@@ -97,6 +97,58 @@ inline float FlowSign(const uint8_t* a, const uint8_t* b, int w, int h, int stri
     return ep <= em ? 1.f : -1.f;
 }
 // END_BLUR
+
+// BEGIN_FLOWINTERP
+inline float LumaOf(const float* c) { return 0.25f * c[0] + 0.5f * c[1] + 0.25f * c[2]; }
+
+// In-between frame at time t from frames a (t = 0) and b (t = 1), using flow a->b (fab) and b->a (fba), any resolution.
+// Flow from the in-between frame to each neighbour uses Super SloMo's linear combination of the two flows:
+//   F_t0 = -(1-t) t F_01 + t^2 F_10      F_t1 = (1-t)^2 F_01 - t (1-t) F_10
+inline void FlowInterpolateRGBA(const uint8_t* a, const uint8_t* b, int w, int h, int astride, int bstride,
+                                const float* fab, int abw, int abh, int abstride,
+                                const float* fba, int baw, int bah, int bastride,
+                                float sign, float t, uint8_t* dst, int dstride) {
+    const float abfx = (float)abw / (float)w, abfy = (float)abh / (float)h, abvx = (float)w / (float)abw, abvy = (float)h / (float)abh;
+    const float bafx = (float)baw / (float)w, bafy = (float)bah / (float)h, bavx = (float)w / (float)baw, bavy = (float)h / (float)bah;
+    const float maxMove = 0.2f * (float)std::max(w, h);
+    const float c01 = (1.f - t) * t, c10 = t * t, c11 = (1.f - t) * (1.f - t);
+    ParallelRows(h, [=](int y) {
+        const int iy1 = std::min((int)(((float)y + 0.5f) * abfy), abh - 1);
+        const int iy2 = std::min((int)(((float)y + 0.5f) * bafy), bah - 1);
+        for (int x = 0; x < w; x++) {
+            const int ix1 = std::min((int)(((float)x + 0.5f) * abfx), abw - 1);
+            const int ix2 = std::min((int)(((float)x + 0.5f) * bafx), baw - 1);
+            const float* v01 = fab + iy1 * abstride + ix1 * 2;
+            const float* v10 = fba + iy2 * bastride + ix2 * 2;
+            const float f01x = v01[0] * abvx * sign, f01y = v01[1] * abvy * sign;
+            const float f10x = v10[0] * bavx * sign, f10y = v10[1] * bavy * sign;
+            const float t0x = -c01 * f01x + c10 * f10x, t0y = -c01 * f01y + c10 * f10y;
+            const float t1x = c11 * f01x - c01 * f10x, t1y = c11 * f01y - c01 * f10y;
+            const bool reliable = std::isfinite(t0x) && std::isfinite(t0y) && std::isfinite(t1x) && std::isfinite(t1y) &&
+                                  std::fabs(t0x) < maxMove && std::fabs(t0y) < maxMove && std::fabs(t1x) < maxMove && std::fabs(t1y) < maxMove;
+            float ca[4], cb[4], out[4];
+            uint8_t* o = dst + y * dstride + x * 4;
+            if (!reliable) {                                   // garbage flow: keep the nearer frame untouched
+                SampleRGBA(t < 0.5f ? a : b, w, h, t < 0.5f ? astride : bstride, (float)x, (float)y, out);
+                for (int c = 0; c < 4; c++) o[c] = (uint8_t)(out[c] + 0.5f);
+                continue;
+            }
+            SampleRGBA(a, w, h, astride, (float)x + t0x, (float)y + t0y, ca);
+            SampleRGBA(b, w, h, bstride, (float)x + t1x, (float)y + t1y, cb);
+            // Both samples should show the same thing. If not, the pixel is occluded in one frame: trust the nearer frame.
+            const float diff = std::fabs(LumaOf(ca) - LumaOf(cb));
+            const float conf = std::min(std::max(1.f - (diff - 8.f) / 40.f, 0.f), 1.f);
+            const float* nearest = t < 0.5f ? ca : cb;
+            for (int c = 0; c < 4; c++) {
+                const float mix = (1.f - t) * ca[c] + t * cb[c];
+                out[c] = conf * mix + (1.f - conf) * nearest[c];
+                o[c] = (uint8_t)(std::min(std::max(out[c], 0.f), 255.f) + 0.5f);
+            }
+        }
+    });
+}
+// END_FLOWINTERP
+
 }
 
 @implementation MotionBlurKit
@@ -133,6 +185,36 @@ inline float FlowSign(const uint8_t* a, const uint8_t* b, int w, int h, int stri
     CVPixelBufferUnlockBaseAddress(output, 0);
     CVPixelBufferUnlockBaseAddress(flow, kCVPixelBufferLock_ReadOnly);
     CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+    return YES;
+}
+
++ (BOOL)interpolate:(CVPixelBufferRef)a b:(CVPixelBufferRef)b flowAB:(CVPixelBufferRef)flowAB flowBA:(CVPixelBufferRef)flowBA
+               sign:(float)sign t:(float)t output:(CVPixelBufferRef)output {
+    if (CVPixelBufferGetPixelFormatType(flowAB) != kCVPixelFormatType_TwoComponent32Float ||
+        CVPixelBufferGetPixelFormatType(flowBA) != kCVPixelFormatType_TwoComponent32Float ||
+        CVPixelBufferGetPixelFormatType(a) != kCVPixelFormatType_32BGRA || CVPixelBufferGetPixelFormatType(b) != kCVPixelFormatType_32BGRA ||
+        CVPixelBufferGetPixelFormatType(output) != kCVPixelFormatType_32BGRA ||
+        CVPixelBufferGetWidth(a) != CVPixelBufferGetWidth(output) || CVPixelBufferGetHeight(a) != CVPixelBufferGetHeight(output) ||
+        CVPixelBufferGetWidth(b) != CVPixelBufferGetWidth(output) || CVPixelBufferGetHeight(b) != CVPixelBufferGetHeight(output)) return NO;
+    CVPixelBufferLockBaseAddress(a, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferLockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferLockBaseAddress(flowAB, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferLockBaseAddress(flowBA, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferLockBaseAddress(output, 0);
+    FlowInterpolateRGBA((const uint8_t *)CVPixelBufferGetBaseAddress(a), (const uint8_t *)CVPixelBufferGetBaseAddress(b),
+                        (int)CVPixelBufferGetWidth(output), (int)CVPixelBufferGetHeight(output),
+                        (int)CVPixelBufferGetBytesPerRow(a), (int)CVPixelBufferGetBytesPerRow(b),
+                        (const float *)CVPixelBufferGetBaseAddress(flowAB), (int)CVPixelBufferGetWidth(flowAB), (int)CVPixelBufferGetHeight(flowAB),
+                        (int)(CVPixelBufferGetBytesPerRow(flowAB) / 4),
+                        (const float *)CVPixelBufferGetBaseAddress(flowBA), (int)CVPixelBufferGetWidth(flowBA), (int)CVPixelBufferGetHeight(flowBA),
+                        (int)(CVPixelBufferGetBytesPerRow(flowBA) / 4),
+                        sign, std::min(std::max(t, 0.f), 1.f),
+                        (uint8_t *)CVPixelBufferGetBaseAddress(output), (int)CVPixelBufferGetBytesPerRow(output));
+    CVPixelBufferUnlockBaseAddress(output, 0);
+    CVPixelBufferUnlockBaseAddress(flowBA, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferUnlockBaseAddress(flowAB, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferUnlockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferUnlockBaseAddress(a, kCVPixelBufferLock_ReadOnly);
     return YES;
 }
 @end
