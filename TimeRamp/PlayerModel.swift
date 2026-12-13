@@ -25,6 +25,7 @@ final class PlayerModel: ObservableObject {
     @Published var playing = false
     @Published var hasVideo = false
     @Published var loading = false
+    @Published var speedNow = 1.0               // playback speed at the playhead (source seconds per output second)
     @Published var previewImage: CGImage?
     var curve: SpeedCurve?
     var timeline: Timeline?
@@ -119,7 +120,7 @@ final class PlayerModel: ObservableObject {
     /// Call when the speed graph or the pieces change, so playback follows the edit.
     func invalidate() {
         mapper = nil
-        if !playing, hasVideo { outTime = outputTime(forSource: progress) }
+        if !playing, hasVideo { outTime = outputTime(forSource: progress); updateSpeed() }
     }
 
     /// First output time at which the edited timeline shows source position p.
@@ -134,12 +135,20 @@ final class PlayerModel: ObservableObject {
         return best
     }
 
+    private func updateSpeed() {
+        guard duration > 0, let m = mapper ?? makeMapper() else { return }
+        mapper = m
+        let a = max(outTime - 0.03, 0), b = outTime + 0.03
+        speedNow = abs(m.sourceTime(atOutputTime: b) - m.sourceTime(atOutputTime: a)) / (b - a)
+    }
+
     func seek(_ p: Double) {
         guard hasVideo, !frames.isEmpty else { return }
         let q = min(max(p, 0), 1)
         progress = q
         previewImage = frames[frameIndex(q)]
         outTime = outputTime(forSource: q)
+        updateSpeed()
     }
 
     func toggle() { playing ? pause() : play() }
@@ -165,6 +174,7 @@ final class PlayerModel: ObservableObject {
         if outTime >= m.outputDuration { outTime = m.outputDuration; playing = false }
         progress = min(max(m.sourceTime(atOutputTime: outTime) / duration, 0), 1)
         previewImage = frames[frameIndex(progress)]
+        updateSpeed()
     }
 }
 
