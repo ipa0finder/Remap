@@ -2,8 +2,8 @@ import SwiftUI
 
 private func E(_ a: Double, _ b: Double, _ c: Double, _ d: Double) -> Ease { Ease(x1: a, y1: b, x2: c, y2: d) }
 
-/// Time-remap graphs, in the order of Node Video's left-hand list (first eight, as on its Curve Editor screen), then the extra
-/// graphs from the Node Video / TikTok tutorial (fast start, soft landing). x = time through the piece, y = progress through the source.
+/// The side list on the Curve Editor: Node Video's first eight graphs (handles read off its screenshot / icons).
+/// x = time through the piece, y = progress through the source.
 let curvePresets: [Ease] = [
     Ease.linear,                                    // 1 linear
     E(0.50, 0.00, 0.50, 1.00),                      // 2 ease in-out (handles read off the Node Video screenshot)
@@ -13,10 +13,16 @@ let curvePresets: [Ease] = [
     E(0.36, 0.00, 0.66, -0.56),                     // 6 anticipation: backs up first, then goes
     Ease(x1: 0, y1: 0, x2: 1, y2: 1, wave: 1),      // 7 bounce
     Ease(x1: 0, y1: 0, x2: 1, y2: 1, wave: 2),      // 8 elastic
-    E(0.28, 1.00, 0.00, 0.91), E(0.26, 0.96, 0.00, 0.87), E(0.27, 0.83, 0.33, 0.73), E(0.18, 0.68, 0.00, 0.76),
-    E(0.21, 0.81, 0.00, 0.91), E(0.40, 0.82, 0.00, 0.89), E(0.07, 0.98, 0.00, 0.86), E(0.32, 0.65, 0.19, 0.93),
-    E(0.32, 0.69, 0.00, 0.93), E(0.25, 0.43, 0.00, 0.92), E(0.23, 0.41, 0.00, 0.93), E(0.62, 0.88, 0.12, 0.98),
-    E(0.34, 0.28, 0.66, 0.85), E(0.48, 0.06, 0.00, 0.90),
+]
+
+/// The 22 "Time Remap Graphs" from the video, in the order they appear, with the GRAPH VALUE (x1, y1, x2, y2) shown on screen.
+let premadeGraphs: [Ease] = [
+    E(0.00, 0.00, 1.00, 1.00), E(0.27, 0.83, 0.33, 0.73), E(0.18, 0.68, 0.00, 0.76), E(0.28, 1.00, 0.00, 0.91),
+    E(0.23, 0.41, 0.00, 0.93), E(0.26, 0.96, 0.00, 0.87), E(0.24, 0.70, 0.00, 0.84), E(0.17, 0.17, 0.83, 0.83),
+    E(0.21, 0.81, 0.00, 0.91), E(0.34, 0.28, 0.00, 0.85), E(0.48, 0.06, 0.00, 0.90), E(0.40, 0.82, 0.00, 0.89),
+    E(0.07, 0.98, 0.00, 0.86), E(0.25, 0.43, 0.00, 0.92), E(0.32, 0.69, 0.00, 0.93), E(0.32, 0.65, 0.19, 0.93),
+    E(0.62, 0.88, 0.12, 0.98), E(0.27, 0.99, 0.00, 0.96), E(0.10, 0.96, 0.00, 0.98), E(0.16, 0.94, 0.84, 0.02),
+    E(0.06, 0.45, 0.00, 0.95), E(0.33, 0.00, 0.67, 1.00),
 ]
 
 private enum NV {
@@ -64,6 +70,107 @@ private struct PresetIcon: View {
     }
 }
 
+/// One graph drawn as a small card: box, yellow-less handle lines, the curve, and the GRAPH VALUE underneath.
+private struct GraphCard: View {
+    let ease: Ease
+    let number: Int
+    let on: Bool
+    var body: some View {
+        VStack(spacing: 8) {
+            Canvas { ctx, size in
+                let pad: CGFloat = 10
+                let box = CGRect(x: pad, y: pad, width: size.width - 2 * pad, height: size.height - 2 * pad)
+                ctx.fill(Path(roundedRect: box, cornerRadius: 10), with: .color(Color.black.opacity(0.45)))
+                ctx.stroke(Path(roundedRect: box, cornerRadius: 10), with: .color(Color.white.opacity(0.14)), lineWidth: 1)
+                func pt(_ x: Double, _ y: Double) -> CGPoint {
+                    CGPoint(x: box.minX + CGFloat(x) * box.width, y: box.maxY - CGFloat(y) * box.height)
+                }
+                var h1 = Path(); h1.move(to: pt(0, 0)); h1.addLine(to: pt(ease.x1, ease.y1))
+                var h2 = Path(); h2.move(to: pt(1, 1)); h2.addLine(to: pt(ease.x2, ease.y2))
+                ctx.stroke(h1, with: .color(Theme.cyan.opacity(0.55)), lineWidth: 1.5)
+                ctx.stroke(h2, with: .color(Theme.cyan.opacity(0.55)), lineWidth: 1.5)
+                var curve = Path()
+                for k in 0...80 {
+                    let x = Double(k) / 80
+                    let p = pt(x, ease.eval(x))
+                    if k == 0 { curve.move(to: p) } else { curve.addLine(to: p) }
+                }
+                let shade = GraphicsContext.Shading.linearGradient(
+                    Gradient(colors: [Theme.cyan, Theme.blue]), startPoint: pt(0, 0), endPoint: pt(1, 1))
+                ctx.stroke(curve, with: shade, style: StrokeStyle(lineWidth: 2.6, lineCap: .round, lineJoin: .round))
+                for hp in [pt(ease.x1, ease.y1), pt(ease.x2, ease.y2)] {
+                    ctx.fill(Path(ellipseIn: CGRect(x: hp.x - 4, y: hp.y - 4, width: 8, height: 8)), with: .color(Color.white))
+                }
+            }
+            .frame(height: 112)
+            VStack(spacing: 2) {
+                Text("Graph \(number)").font(.system(size: 13, weight: .bold, design: .rounded)).foregroundColor(.white)
+                Text(String(format: "%.2f, %.2f, %.2f, %.2f", ease.x1, ease.y1, ease.x2, ease.y2))
+                    .font(.system(size: 11, weight: .medium, design: .rounded)).monospacedDigit().foregroundColor(Color.white.opacity(0.55))
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity)
+        .background(Color.white.opacity(on ? 0.12 : 0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .stroke(on ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.clear), lineWidth: 2))
+    }
+}
+
+/// Full page of every premade graph. Tapping one hands it back to the Curve Editor straight away.
+struct PremadeGraphsView: View {
+    let current: Ease?
+    let onPick: (Ease) -> Void
+    let onBack: () -> Void
+    private let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 0) {
+                bar
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 14) {
+                        Text("Tap a graph to put it on the Curve Editor.")
+                            .font(.system(size: 13, weight: .medium, design: .rounded)).foregroundColor(Color.white.opacity(0.55))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        LazyVGrid(columns: columns, spacing: 12) {
+                            ForEach(premadeGraphs.indices, id: \.self) { i in
+                                cell(i)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 14)
+                }
+            }
+        }
+    }
+
+    private var bar: some View {
+        HStack(spacing: 10) {
+            Button { Haptic.tap(); onBack() } label: {
+                Image(systemName: "arrow.left").font(.system(size: 16, weight: .bold)).foregroundColor(.white)
+                    .frame(width: 38, height: 38).background(Color.black.opacity(0.2), in: Circle())
+            }.buttonStyle(PressStyle())
+            Text("Premade Graphs").font(.system(size: 20, weight: .bold, design: .rounded)).foregroundColor(.white)
+            Spacer()
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
+        .background(Theme.grad.ignoresSafeArea(edges: .top))
+    }
+
+    private func cell(_ i: Int) -> some View {
+        let e = premadeGraphs[i]
+        return Button {
+            Haptic.tick()
+            onPick(e)
+        } label: {
+            GraphCard(ease: e, number: i + 1, on: current == e)
+        }.buttonStyle(PressStyle())
+    }
+}
+
 /// Node Video's Curve Editor layout in this app's own look: title bar with back and undo/redo, Time Remap row, KeyFrames row,
 /// preset graphs down the left, the value graph with two draggable handles (corner values labelled), and the clip timeline strip.
 struct CurveEditorView: View {
@@ -77,6 +184,7 @@ struct CurveEditorView: View {
     private let panelH: CGFloat = 230
     private let colW: CGFloat = 46
     @State private var dragging = false
+    @State private var showPremade = false
 
     private var index: Int? { timeline.targetIndex(at: player.progress) }
     private var piece: Piece? { index.map { timeline.pieces[$0] } }
@@ -96,6 +204,17 @@ struct CurveEditorView: View {
         }
         .background(Theme.card)
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .fullScreenCover(isPresented: $showPremade) {
+            PremadeGraphsView(current: piece?.ease, onPick: { applyPremade($0) }, onBack: { showPremade = false })
+        }
+    }
+
+    private func applyPremade(_ e: Ease) {
+        showPremade = false
+        guard let i = index else { return }
+        Haptic.tap()
+        if piece?.ease != e { timeline.checkpoint() }
+        timeline.setEase(at: i, e, defaultSeconds: sourceSeconds)
     }
 
     // MARK: title bar
@@ -302,6 +421,7 @@ struct CurveEditorView: View {
                 .position(x: g.X(1), y: g.Y(1) - 20)
 
             menuButton.position(x: 20, y: g.Y(1) - 14)
+            premadeButton.position(x: size.width - 100, y: size.height - 22)
 
             if e.wave == 0 {
                 handle(1, g, e)
@@ -310,6 +430,17 @@ struct CurveEditorView: View {
         }
         .frame(width: size.width, height: size.height)
         .coordinateSpace(name: "curvePanel")
+    }
+
+    private var premadeButton: some View {
+        Button { Haptic.tap(); showPremade = true } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "square.grid.2x2.fill").font(.system(size: 13, weight: .bold))
+                Text("Premade Graphs").font(.system(size: 14, weight: .bold, design: .rounded))
+            }
+            .foregroundColor(.white).padding(.horizontal, 14).frame(height: 34)
+            .background(Theme.grad, in: Capsule())
+        }.buttonStyle(PressStyle())
     }
 
     private var menuButton: some View {
