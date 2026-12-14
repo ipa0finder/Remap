@@ -121,9 +121,20 @@ struct SpeedEditorView: View {
     private var speedSection: some View {
         VStack(spacing: 14) {
             readoutRow
+            curveWarning
             SegmentedChips(options: [("Curve", 0), ("Speed", 1)], selection: $editMode)
             SpeedGraphView(curve: curve, progress: $player.progress, selected: $selected, onScrub: { player.seek($0) }, onInteract: { graphBusy = $0 })
             presetRow
+        }
+    }
+
+    /// A piece with a curve ignores the speed graph. Say so, instead of letting speed edits silently do nothing.
+    @ViewBuilder private var curveWarning: some View {
+        if timeline.pieces.contains(where: { $0.ease != nil }) {
+            Text("A curve is on for part of this clip, so the speed graph is ignored there. In Curve, open the menu and choose \"Use the Speed graph instead\" to hand control back.")
+                .font(.system(size: 11, weight: .medium)).foregroundColor(Theme.cyan)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8).background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
     }
 
