@@ -262,6 +262,8 @@ struct CurveEditorView: View {
                 Image(systemName: "chart.xyaxis.line").font(.system(size: 14, weight: .semibold)).foregroundColor(Color.white.opacity(0.7))
                 Text("Time Remap").font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
                 Spacer()
+                Text(String(format: "%.2f×", player.speedNow))
+                    .font(.system(size: 12, weight: .semibold)).monospacedDigit().foregroundColor(Color.white.opacity(0.6))
                 Text(timecode(player.progress * player.duration))
                     .font(.system(size: 14, weight: .semibold)).monospacedDigit().foregroundStyle(Theme.grad)
             }
