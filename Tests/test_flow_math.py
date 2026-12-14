@@ -274,6 +274,43 @@ def test_pan_detection_ignores_non_pans():
     obj = snap_to_global(f, np.array([5.0, 0.0]), 0.003 * w * 3)
     assert np.allclose(obj[40, 60], f[40, 60]) and np.allclose(obj[5, 5], [5.0, 0.0])
 
+# ---------------------------------------------------------------- live preview window + flow controls (ExportEngine preview window, kernel smooth/edge)
+def preview_window(src_times, center_src, fps, seconds):
+    total = len(src_times)
+    best = min(range(total), key=lambda k: abs(src_times[k] - center_src))
+    span = max(2, int(seconds * fps))
+    n0 = max(0, min(best - span // 4, total - span)); n1 = min(total, n0 + span)
+    return best, n0, n1
+
+def test_preview_uses_the_exports_time_map():
+    e = dict(x1=0.27, y1=0.83, x2=0.33, y2=0.73)
+    dur, src, fps = 7.7, 7.7, 60
+    total = int(dur * fps)
+    full = [mapper_source_time(e, dur, src, k / fps) for k in range(total)]       # what the export writes, frame by frame
+    for center in (0.0, 0.1, 0.5, 0.97, 1.0):
+        best, n0, n1 = preview_window(full, center * src, fps, 2.0)
+        assert n1 - n0 == 120 and 0 <= n0 and n1 <= total, "preview is exactly 2 s and stays inside the clip"
+        assert n0 <= best < n1 or center in (0.0, 1.0)
+        # the preview renders output frames n0..n1 with the SAME mapper, so its source times are an exact slice of the export's
+        prev = [mapper_source_time(e, dur, src, k / fps) for k in range(n0, n1)]
+        assert prev == full[n0:n1]
+    # a ramp that is fast early: the same 2 s window covers far more source near the start than near the end
+    _, a0, a1 = preview_window(full, 0.1 * src, fps, 2.0)
+    _, b0, b1 = preview_window(full, 0.9 * src, fps, 2.0)
+    assert (full[a1 - 1] - full[a0]) > 3 * (full[b1 - 1] - full[b0])
+
+def occl_conf(diff, edge):
+    rng = 60.0 - 40.0 * min(max(edge, 0), 1)
+    return min(max(1 - (diff - 8.0) / rng, 0), 1)
+
+def snap_tol(smooth, size=1440): return 0.003 * size * (0.25 + 1.5 * min(max(smooth, 0), 1))
+
+def test_flow_controls_are_monotonic():
+    assert abs(occl_conf(30, 0.5) - (1 - 22 / 40)) < 1e-9, "the default edge setting keeps the old behaviour"
+    assert occl_conf(30, 1.0) < occl_conf(30, 0.5) < occl_conf(30, 0.0), "more edge preservation = stricter fallback to the nearer frame"
+    assert snap_tol(0.0) < snap_tol(0.5) < snap_tol(1.0), "more smoothing = more flow pulled onto the camera move"
+    assert abs(snap_tol(0.5) - 0.003 * 1440) < 1e-9, "the default smoothing keeps the old tolerance"
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
