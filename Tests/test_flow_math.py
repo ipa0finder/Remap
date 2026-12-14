@@ -219,6 +219,61 @@ def test_curve_changes_timing_and_is_monotonic():
     assert speed.max() > 2.0 and speed.min() < 0.5
     assert abs(st[0]) < 1e-6 and abs(st[-1] - src) < 1e-3, "starts at the first frame, ends on the last"
 
+# ---------------------------------------------------------------- bug 3: wobbling lines on camera pans (pan lock = rigid snap to the global move)
+def global_motion(f, tol):
+    xs, ys = f[..., 0].ravel(), f[..., 1].ravel()
+    g = np.array([np.median(xs), np.median(ys)])
+    cov = (np.hypot(xs - g[0], ys - g[1]) < tol).mean()
+    return g, cov
+
+def snap_to_global(f, g, tol):
+    r = f - g
+    mag = np.hypot(r[..., 0], r[..., 1])
+    s = np.clip((mag - tol) / tol, 0, 1)[..., None]          # 0 inside tol (rigid), 1 beyond 2 tol (own flow)
+    return g + r * s
+
+def lines_scene(w=160, h=96, dx=0.0):
+    """Thin dark outlines (about 2 px) on a flat background, drawn with soft edges so any sub-pixel shift is exact."""
+    ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
+    ink = np.zeros((h, w), np.float32)
+    for x in range(10, w, 14): ink = np.maximum(ink, np.exp(-((xs - x - dx) ** 2) / (2 * 0.9 ** 2)))
+    for y in range(8, h, 12): ink = np.maximum(ink, np.exp(-((ys - y) ** 2) / (2 * 0.9 ** 2)))
+    img = np.full((h, w, 4), 255, np.float32)
+    img[..., :3] = (255 * (1 - ink))[..., None]
+    return img
+
+def test_pan_lock_keeps_lines_rigid():
+    rng = np.random.default_rng(3)
+    d = 7.0
+    a, b = lines_scene(), lines_scene(dx=d)
+    h, w = a.shape[:2]
+    noise = rng.normal(0, 0.8, (h, w, 2)).astype(np.float32)      # per-pixel flow error, as a low-resolution flow upsampled
+    f01 = np.zeros((h, w, 2), np.float32); f01[..., 0] = d; f01 += noise
+    f10 = -np.zeros_like(f01); f10[..., 0] = -d; f10 += rng.normal(0, 0.8, (h, w, 2)).astype(np.float32)
+    g01, c01 = global_motion(f01, 0.006 * w * 3); g10, _ = global_motion(f10, 0.006 * w * 3)
+    assert c01 > 0.8 and np.hypot(*g01) > 0.004 * w, "a rigid pan must be detected"
+    t = 0.4
+    truth = lines_scene(dx=d * t)
+    noisy = np.abs(flow_interpolate(a, b, f01, f10, t)[..., :3] - truth[..., :3]).mean()
+    tol = 2.0                                                     # ~2.5 sigma of the flow noise, like 0.3% of the width on real video
+    s01, s10 = snap_to_global(f01, g01, tol), snap_to_global(f10, g10, tol)
+    locked = np.abs(flow_interpolate(a, b, s01, s10, t)[..., :3] - truth[..., :3]).mean()
+    print(f"  line-art pan, mean error vs truth: raw noisy flow {noisy:.2f}, pan-locked {locked:.2f}")
+    assert locked < 0.5 * noisy, "snapping to the camera move must straighten the wobble"
+
+def test_pan_detection_ignores_non_pans():
+    h, w = 96, 160
+    f = np.zeros((h, w, 2), np.float32); f[..., 0] = 5.0
+    f[20:70, 30:110] = np.array([-9.0, 4.0], np.float32)          # a big object moving its own way: over 30% of the frame
+    _, cov = global_motion(f, 0.006 * w * 3)
+    assert cov < 0.8, "a frame dominated by independent motion is NOT a pan, RIFE should handle it"
+    pan = np.zeros((h, w, 2), np.float32); pan[..., 0] = 5.0
+    assert global_motion(pan, 0.006 * w * 3)[1] > 0.99
+    # an object that moves differently must keep its own flow after snapping
+    g, _ = global_motion(pan, 1.0)
+    obj = snap_to_global(f, np.array([5.0, 0.0]), 0.003 * w * 3)
+    assert np.allclose(obj[40, 60], f[40, 60]) and np.allclose(obj[5, 5], [5.0, 0.0])
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
