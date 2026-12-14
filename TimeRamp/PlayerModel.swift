@@ -34,6 +34,7 @@ final class PlayerModel: ObservableObject {
     private var frames: [CGImage] = []
     private var fps = 24.0
     private var mapper: SpeedCurveMapper?
+    private var mapperStamp = ""
     private var outTime = 0.0
     private var lastTick = 0.0
     private var generation = 0
@@ -117,6 +118,19 @@ final class PlayerModel: ObservableObject {
         return SpeedCurveMapper(curve: c, timeline: t, sourceDuration: duration, sourceFPS: fps, outputFPS: 30)
     }
 
+    /// What the time map was built from. If the pieces (curves, splits, freezes) or the speed graph differ, the map is rebuilt, so
+    /// playback can never keep following an old edit even if a change notification is missed.
+    private func stamp() -> String {
+        guard let c = curve, let t = timeline else { return "" }
+        return String(describing: t.pieces) + "|" + String(describing: c.keys)
+    }
+
+    private func currentMapper() -> SpeedCurveMapper? {
+        let s = stamp()
+        if mapper == nil || s != mapperStamp { mapper = makeMapper(); mapperStamp = s }
+        return mapper
+    }
+
     /// Call when the speed graph or the pieces change, so playback follows the edit.
     func invalidate() {
         mapper = nil
@@ -136,8 +150,7 @@ final class PlayerModel: ObservableObject {
     }
 
     private func updateSpeed() {
-        guard duration > 0, let m = mapper ?? makeMapper() else { return }
-        mapper = m
+        guard duration > 0, let m = currentMapper() else { return }
         let a = max(outTime - 0.03, 0), b = outTime + 0.03
         speedNow = abs(m.sourceTime(atOutputTime: b) - m.sourceTime(atOutputTime: a)) / (b - a)
     }
@@ -154,8 +167,7 @@ final class PlayerModel: ObservableObject {
     func toggle() { playing ? pause() : play() }
 
     func play() {
-        guard hasVideo, !frames.isEmpty, let m = makeMapper() else { return }
-        mapper = m
+        guard hasVideo, !frames.isEmpty, let m = currentMapper() else { return }
         if outTime >= m.outputDuration - 0.05 { outTime = 0 }
         lastTick = CACurrentMediaTime()
         playing = true
@@ -168,8 +180,7 @@ final class PlayerModel: ObservableObject {
         let now = CACurrentMediaTime()
         let dt = min(now - lastTick, 0.1)
         lastTick = now
-        if mapper == nil { mapper = makeMapper() }
-        guard let m = mapper else { return }
+        guard let m = currentMapper() else { return }
         outTime += dt
         if outTime >= m.outputDuration { outTime = m.outputDuration; playing = false }
         progress = min(max(m.sourceTime(atOutputTime: outTime) / duration, 0), 1)
