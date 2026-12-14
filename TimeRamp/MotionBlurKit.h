@@ -14,8 +14,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Flow-based in-between frame (Flowframes' optical-flow mode): a and b are 32BGRA of the same size, flowAB is Vision flow a->b and
 /// flowBA is b->a (float32 pairs, any size, same sign convention). t is the position between a and b (0...1).
 /// Each pixel is pulled from both neighbours along the flow; where the two disagree (occlusion, bad flow) the nearer frame wins.
+/// smooth (0...1): how hard flow that only differs by noise is pulled onto the camera move. edge (0...1): how strictly mismatched pixels fall back to the nearer frame.
 + (BOOL)interpolate:(CVPixelBufferRef)a b:(CVPixelBufferRef)b flowAB:(CVPixelBufferRef)flowAB flowBA:(CVPixelBufferRef)flowBA
-               sign:(float)sign t:(float)t output:(CVPixelBufferRef)output;
+               sign:(float)sign t:(float)t smooth:(float)smooth edge:(float)edge output:(CVPixelBufferRef)output;
 
 /// The camera move hidden in a flow field: median vector in flow-grid pixels, and the share of vectors that agree with it (1 = a rigid pan).
 + (BOOL)globalMotion:(CVPixelBufferRef)flow x:(float *)gx y:(float *)gy coverage:(float *)coverage;
