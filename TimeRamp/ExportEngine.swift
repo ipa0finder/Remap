@@ -4,7 +4,7 @@ import CoreVideo
 import Foundation
 import Vision
 
-struct ExportOptions {
+struct ExportOptions: Equatable {
     enum Mode: String, CaseIterable { case rife = "RIFE v4", anime = "RIFE anime", flow = "Optical flow", blend = "Frame blend" }
     enum Quality: String, CaseIterable { case max = "Max", balanced = "Balanced", fast = "Fast" }
     var mode: Mode = .rife
@@ -24,6 +24,12 @@ struct ExportOptions {
     enum BlurDirection: String, CaseIterable { case backward = "Backward", centered = "Centered", forward = "Forward" }
     var blurDirection: BlurDirection = .backward
     var blurHD = false                   // slower, more accurate optical flow
+    var flowSmooth = 0.5                 // 0...1 vector smoothing: flow that only differs by noise is pulled onto the camera move
+    var flowEdge = 0.5                   // 0...1 edge preservation: mismatched pixels fall back to the nearer frame sooner (sharper lines)
+    // Live preview: render a short, downscaled window of the SAME export (same time map, same synthesis) instead of the whole clip.
+    var previewCenter: Double? = nil     // source position 0...1 to render around, nil = the whole clip
+    var previewSeconds = 2.0
+    var previewMaxSide = 0               // longest side in pixels, 0 = full size
 }
 
 private struct ExportError: LocalizedError {
@@ -411,7 +417,10 @@ final class ExportJob: ObservableObject {
         guard let track = asset.tracks(withMediaType: .video).first else { throw ExportError(message: "No video track") }
         let duration = asset.duration.seconds
         let size = track.naturalSize
-        let w = Int(size.width), h = Int(size.height)
+        let natW = Int(size.width), natH = Int(size.height)
+        let pk = opts.previewMaxSide > 0 ? min(1.0, Double(opts.previewMaxSide) / Double(max(natW, natH, 1))) : 1.0
+        let w = pk < 1 ? max(2, Int(Double(natW) * pk) / 2 * 2) : natW
+        let h = pk < 1 ? max(2, Int(Double(natH) * pk) / 2 * 2) : natH
 
         // Pass 1: tiny luma signatures for scene cuts and duplicate frames.
         let analysis = FrameAnalysis(cutThreshold: opts.cutSensitivity, dupThreshold: opts.dupThreshold)
@@ -439,6 +448,20 @@ final class ExportJob: ObservableObject {
         let outFPS = opts.outputFPS > 0 ? opts.outputFPS : (opts.outputFPS < 0 ? srcFPS * -opts.outputFPS : srcFPS)
         let mapper = SpeedCurveMapper(curve: curve, timeline: timeline, sourceDuration: duration, sourceFPS: srcFPS, outputFPS: outFPS)
         let total = mapper.outputFrameCount
+        // Live preview window: the output frames around the playhead, picked with the same time map the export uses.
+        var n0 = 0, n1 = total
+        if let c = opts.previewCenter {
+            let target = c * duration
+            var best = 0, bestD = Double.infinity
+            for k in 0..<total {
+                let d = abs(mapper.sample(k).sourceTime - target)
+                if d < bestD { bestD = d; best = k }
+            }
+            let span = max(2, Int(opts.previewSeconds * outFPS))
+            n0 = max(0, min(best - span / 4, total - span))
+            n1 = min(total, n0 + span)
+        }
+        let count = max(1, n1 - n0)
         let shutter = opts.shutterAngle / 360
         // Anime is drawn on 2s/3s: each drawing is held for 2-3 source frames. Interpolating every source interval on its own then moves
         // only during every other interval, which looks like stutter. When many frames are held, interpolate drawing to drawing instead.
@@ -475,7 +498,7 @@ final class ExportJob: ObservableObject {
         var synthTotal = 0
         var countedPlan: FramePlan?
         var blurNeeded = 0
-        for n in 0..<total {
+        for n in n0..<n1 {
             let s = mapper.sample(n)
             let p = analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts)
             let st = abs(mapper.sample(n + 1).sourcePos - s.sourcePos)
@@ -486,7 +509,7 @@ final class ExportJob: ObservableObject {
         }
 
         // Writer
-        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("TimeRamp-\(Int(Date().timeIntervalSince1970)).mp4")
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent(opts.previewCenter != nil ? "TimeRampPreview-\(UUID().uuidString).mp4" : "TimeRamp-\(Int(Date().timeIntervalSince1970)).mp4")
         try? FileManager.default.removeItem(at: outURL)
         let writer = try AVAssetWriter(outputURL: outURL, fileType: .mp4)
         // Match or beat the source's quality: at least the source bitrate (scaled for higher fps), and never below 0.25 bits per pixel.
@@ -511,7 +534,7 @@ final class ExportJob: ObservableObject {
 
         // Forward-only plain edits decode in one pass; reverse, freeze and motion blur need any-order access.
         let frames: FrameSource
-        if !timeline.isTrivial {
+        if !timeline.isTrivial || opts.previewCenter != nil {
             frames = RandomAccessFrames(asset: asset, track: track, fps: srcFPS, total: analysis.frameCount, width: w, height: h)
         } else {
             frames = try SequentialFrames(asset: asset, track: track)
@@ -578,7 +601,7 @@ final class ExportJob: ObservableObject {
             }
         }
 
-        for n in 0..<total {
+        for n in n0..<n1 {
             try checkCancel()
             let s = mapper.sample(n)
             var plan = analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts)
@@ -614,7 +637,7 @@ final class ExportJob: ObservableObject {
                     // Camera pans: RIFE re-draws the picture and bends thin lines. When the whole frame moves together, shift it rigidly instead.
                     loadPairFlows(plan.a, fa, plan.b, fb)
                     if ipPan, let f1 = ipAB, let f2 = ipBA,
-                       MotionBlurKit.interpolate(fa, b: fb, flowAB: f1, flowBA: f2, sign: ipSign, t: Float(plan.t), output: dstBuf) {
+                       MotionBlurKit.interpolate(fa, b: fb, flowAB: f1, flowBA: f2, sign: ipSign, t: Float(plan.t), smooth: Float(opts.flowSmooth), edge: Float(opts.flowEdge), output: dstBuf) {
                         done = true
                         panFrames += 1
                     }
@@ -628,7 +651,7 @@ final class ExportJob: ObservableObject {
                     // Pure optical-flow interpolation: flow once per source pair, then warp both neighbours.
                     loadPairFlows(plan.a, fa, plan.b, fb)
                     if let f1 = ipAB, let f2 = ipBA,
-                       MotionBlurKit.interpolate(fa, b: fb, flowAB: f1, flowBA: f2, sign: ipSign, t: Float(plan.t), output: dstBuf) {
+                       MotionBlurKit.interpolate(fa, b: fb, flowAB: f1, flowBA: f2, sign: ipSign, t: Float(plan.t), smooth: Float(opts.flowSmooth), edge: Float(opts.flowEdge), output: dstBuf) {
                         done = true
                         flowFrames += 1
                     }
@@ -674,19 +697,19 @@ final class ExportJob: ObservableObject {
                 audio?.pump(upTo: Double(n) / outFPS + 1)
                 Thread.sleep(forTimeInterval: 0.004)
             }
-            let pts = CMTime(seconds: Double(n) / outFPS, preferredTimescale: 60000)
+            let pts = CMTime(seconds: Double(n - n0) / outFPS, preferredTimescale: 60000)
             if !adaptor.append(outBuf, withPresentationTime: pts) { throw writer.error ?? ExportError(message: "Write failed") }
             audio?.pump(upTo: Double(n) / outFPS + 0.5)
 
             if n % 2 == 0 {
-                let frac = Double(n + 1) / Double(total)
+                let frac = Double(n - n0 + 1) / Double(count)
                 let perSynth = synthDone > 0 ? synthSeconds / Double(synthDone) : 0
                 let perBlur = blurAttempts > 0 ? blurSeconds / Double(blurAttempts) : 0
                 let eta = Int(perSynth * Double(max(synthTotal - synthDone, 0)) + perBlur * Double(max(blurNeeded - blurAttempts, 0)))
                 let haveRate = synthDone > 0 || blurAttempts > 0
                 let etaText = haveRate ? (eta >= 90 ? " · ~\(eta / 60) min left" : " · ~\(eta)s left") : ""
                 let blurText = opts.motionBlur ? " · \(blurAttempts)/\(blurNeeded) blurred" : ""
-                post(0.1 + 0.9 * frac, "Frame \(n + 1)/\(total) · \(synthDone)/\(synthTotal) synthesized\(blurText)\(etaText)\(note)\(rifeFailed ? " · RIFE failed, blending" : "")")
+                post(0.1 + 0.9 * frac, "Frame \(n - n0 + 1)/\(count) · \(synthDone)/\(synthTotal) synthesized\(blurText)\(etaText)\(note)\(rifeFailed ? " · RIFE failed, blending" : "")")
             }
         }
         input.markAsFinished()
