@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 #include <dispatch/dispatch.h>
 
 namespace {
@@ -101,27 +102,68 @@ inline float FlowSign(const uint8_t* a, const uint8_t* b, int w, int h, int stri
 // BEGIN_FLOWINTERP
 inline float LumaOf(const float* c) { return 0.25f * c[0] + 0.5f * c[1] + 0.25f * c[2]; }
 
+// Bilinear read of a 2-channel flow grid at flow-grid position (gx, gy). Nearest reads leave stair steps that show up as wobbling lines.
+inline void FlowAt(const float* f, int fw, int fh, int stride, float gx, float gy, float* o) {
+    gx = std::min(std::max(gx, 0.f), (float)(fw - 1));
+    gy = std::min(std::max(gy, 0.f), (float)(fh - 1));
+    const int x0 = (int)gx, y0 = (int)gy, x1 = std::min(x0 + 1, fw - 1), y1 = std::min(y0 + 1, fh - 1);
+    const float ax = gx - (float)x0, ay = gy - (float)y0;
+    const float* p00 = f + y0 * stride + x0 * 2; const float* p10 = f + y0 * stride + x1 * 2;
+    const float* p01 = f + y1 * stride + x0 * 2; const float* p11 = f + y1 * stride + x1 * 2;
+    for (int c = 0; c < 2; c++) o[c] = (p00[c] * (1.f - ax) + p10[c] * ax) * (1.f - ay) + (p01[c] * (1.f - ax) + p11[c] * ax) * ay;
+}
+
+// Median flow vector (the camera move) and the share of vectors within tol flow-pixels of it (how rigid the move is).
+inline void GlobalMotion(const float* f, int fw, int fh, int stride, float tol, float* gx, float* gy, float* cov) {
+    std::vector<float> xs, ys;
+    const int sx = std::max(1, fw / 48), sy = std::max(1, fh / 36);
+    for (int y = sy / 2; y < fh; y += sy)
+        for (int x = sx / 2; x < fw; x += sx) {
+            const float* v = f + y * stride + x * 2;
+            if (std::isfinite(v[0]) && std::isfinite(v[1])) { xs.push_back(v[0]); ys.push_back(v[1]); }
+        }
+    if (xs.empty()) { *gx = 0.f; *gy = 0.f; *cov = 0.f; return; }
+    std::vector<float> a = xs, b = ys;
+    std::nth_element(a.begin(), a.begin() + a.size() / 2, a.end());
+    std::nth_element(b.begin(), b.begin() + b.size() / 2, b.end());
+    *gx = a[a.size() / 2]; *gy = b[b.size() / 2];
+    int n = 0;
+    for (size_t i = 0; i < xs.size(); i++) if (std::hypot(xs[i] - *gx, ys[i] - *gy) < tol) n++;
+    *cov = (float)n / (float)xs.size();
+}
+
+// Pull a pixel's flow onto the global move when it only differs by noise: inside tol it becomes exactly the camera move (rigid, lines stay
+// straight), between tol and 2 tol it blends back to its own flow, beyond that it keeps its own flow (a character moving on its own).
+inline void SnapToGlobal(float& fx, float& fy, float gx, float gy, float tol) {
+    const float rx = fx - gx, ry = fy - gy;
+    const float r = std::sqrt(rx * rx + ry * ry);
+    if (r >= 2.f * tol) return;
+    const float s = r <= tol ? 0.f : (r - tol) / tol;
+    fx = gx + rx * s; fy = gy + ry * s;
+}
+
 // In-between frame at time t from frames a (t = 0) and b (t = 1), using flow a->b (fab) and b->a (fba), any resolution.
 // Flow from the in-between frame to each neighbour uses Super SloMo's linear combination of the two flows:
 //   F_t0 = -(1-t) t F_01 + t^2 F_10      F_t1 = (1-t)^2 F_01 - t (1-t) F_10
+// g01 / g10 are the global (camera) flows in flow-grid pixels; snapTol is in output pixels.
 inline void FlowInterpolateRGBA(const uint8_t* a, const uint8_t* b, int w, int h, int astride, int bstride,
-                                const float* fab, int abw, int abh, int abstride,
-                                const float* fba, int baw, int bah, int bastride,
-                                float sign, float t, uint8_t* dst, int dstride) {
+                                const float* fab, int abw, int abh, int abstride, float g01x, float g01y,
+                                const float* fba, int baw, int bah, int bastride, float g10x, float g10y,
+                                float snapTol, float sign, float t, uint8_t* dst, int dstride) {
     const float abfx = (float)abw / (float)w, abfy = (float)abh / (float)h, abvx = (float)w / (float)abw, abvy = (float)h / (float)abh;
     const float bafx = (float)baw / (float)w, bafy = (float)bah / (float)h, bavx = (float)w / (float)baw, bavy = (float)h / (float)bah;
     const float maxMove = 0.2f * (float)std::max(w, h);
     const float c01 = (1.f - t) * t, c10 = t * t, c11 = (1.f - t) * (1.f - t);
+    const float G01x = g01x * abvx * sign, G01y = g01y * abvy * sign, G10x = g10x * bavx * sign, G10y = g10y * bavy * sign;
     ParallelRows(h, [=](int y) {
-        const int iy1 = std::min((int)(((float)y + 0.5f) * abfy), abh - 1);
-        const int iy2 = std::min((int)(((float)y + 0.5f) * bafy), bah - 1);
         for (int x = 0; x < w; x++) {
-            const int ix1 = std::min((int)(((float)x + 0.5f) * abfx), abw - 1);
-            const int ix2 = std::min((int)(((float)x + 0.5f) * bafx), baw - 1);
-            const float* v01 = fab + iy1 * abstride + ix1 * 2;
-            const float* v10 = fba + iy2 * bastride + ix2 * 2;
-            const float f01x = v01[0] * abvx * sign, f01y = v01[1] * abvy * sign;
-            const float f10x = v10[0] * bavx * sign, f10y = v10[1] * bavy * sign;
+            float v01[2], v10[2];
+            FlowAt(fab, abw, abh, abstride, ((float)x + 0.5f) * abfx - 0.5f, ((float)y + 0.5f) * abfy - 0.5f, v01);
+            FlowAt(fba, baw, bah, bastride, ((float)x + 0.5f) * bafx - 0.5f, ((float)y + 0.5f) * bafy - 0.5f, v10);
+            float f01x = v01[0] * abvx * sign, f01y = v01[1] * abvy * sign;
+            float f10x = v10[0] * bavx * sign, f10y = v10[1] * bavy * sign;
+            SnapToGlobal(f01x, f01y, G01x, G01y, snapTol);
+            SnapToGlobal(f10x, f10y, G10x, G10y, snapTol);
             const float t0x = -c01 * f01x + c10 * f10x, t0y = -c01 * f01y + c10 * f10y;
             const float t1x = c11 * f01x - c01 * f10x, t1y = c11 * f01y - c01 * f10y;
             const bool reliable = std::isfinite(t0x) && std::isfinite(t0y) && std::isfinite(t1x) && std::isfinite(t1y) &&
@@ -201,20 +243,34 @@ inline void FlowInterpolateRGBA(const uint8_t* a, const uint8_t* b, int w, int h
     CVPixelBufferLockBaseAddress(flowAB, kCVPixelBufferLock_ReadOnly);
     CVPixelBufferLockBaseAddress(flowBA, kCVPixelBufferLock_ReadOnly);
     CVPixelBufferLockBaseAddress(output, 0);
-    FlowInterpolateRGBA((const uint8_t *)CVPixelBufferGetBaseAddress(a), (const uint8_t *)CVPixelBufferGetBaseAddress(b),
-                        (int)CVPixelBufferGetWidth(output), (int)CVPixelBufferGetHeight(output),
+    const float *pab = (const float *)CVPixelBufferGetBaseAddress(flowAB);
+    const float *pba = (const float *)CVPixelBufferGetBaseAddress(flowBA);
+    const int abw = (int)CVPixelBufferGetWidth(flowAB), abh = (int)CVPixelBufferGetHeight(flowAB), abs_ = (int)(CVPixelBufferGetBytesPerRow(flowAB) / 4);
+    const int baw = (int)CVPixelBufferGetWidth(flowBA), bah = (int)CVPixelBufferGetHeight(flowBA), bas_ = (int)(CVPixelBufferGetBytesPerRow(flowBA) / 4);
+    float g1x, g1y, c1, g2x, g2y, c2;
+    GlobalMotion(pab, abw, abh, abs_, 0.006f * (float)abw, &g1x, &g1y, &c1);
+    GlobalMotion(pba, baw, bah, bas_, 0.006f * (float)baw, &g2x, &g2y, &c2);
+    const int ow = (int)CVPixelBufferGetWidth(output), oh = (int)CVPixelBufferGetHeight(output);
+    FlowInterpolateRGBA((const uint8_t *)CVPixelBufferGetBaseAddress(a), (const uint8_t *)CVPixelBufferGetBaseAddress(b), ow, oh,
                         (int)CVPixelBufferGetBytesPerRow(a), (int)CVPixelBufferGetBytesPerRow(b),
-                        (const float *)CVPixelBufferGetBaseAddress(flowAB), (int)CVPixelBufferGetWidth(flowAB), (int)CVPixelBufferGetHeight(flowAB),
-                        (int)(CVPixelBufferGetBytesPerRow(flowAB) / 4),
-                        (const float *)CVPixelBufferGetBaseAddress(flowBA), (int)CVPixelBufferGetWidth(flowBA), (int)CVPixelBufferGetHeight(flowBA),
-                        (int)(CVPixelBufferGetBytesPerRow(flowBA) / 4),
-                        sign, std::min(std::max(t, 0.f), 1.f),
+                        pab, abw, abh, abs_, g1x, g1y, pba, baw, bah, bas_, g2x, g2y,
+                        0.003f * (float)std::max(ow, oh), sign, std::min(std::max(t, 0.f), 1.f),
                         (uint8_t *)CVPixelBufferGetBaseAddress(output), (int)CVPixelBufferGetBytesPerRow(output));
     CVPixelBufferUnlockBaseAddress(output, 0);
     CVPixelBufferUnlockBaseAddress(flowBA, kCVPixelBufferLock_ReadOnly);
     CVPixelBufferUnlockBaseAddress(flowAB, kCVPixelBufferLock_ReadOnly);
     CVPixelBufferUnlockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
     CVPixelBufferUnlockBaseAddress(a, kCVPixelBufferLock_ReadOnly);
+    return YES;
+}
+
++ (BOOL)globalMotion:(CVPixelBufferRef)flow x:(float *)gx y:(float *)gy coverage:(float *)coverage {
+    if (CVPixelBufferGetPixelFormatType(flow) != kCVPixelFormatType_TwoComponent32Float) return NO;
+    CVPixelBufferLockBaseAddress(flow, kCVPixelBufferLock_ReadOnly);
+    const int fw = (int)CVPixelBufferGetWidth(flow);
+    GlobalMotion((const float *)CVPixelBufferGetBaseAddress(flow), fw, (int)CVPixelBufferGetHeight(flow),
+                 (int)(CVPixelBufferGetBytesPerRow(flow) / 4), 0.006f * (float)fw, gx, gy, coverage);
+    CVPixelBufferUnlockBaseAddress(flow, kCVPixelBufferLock_ReadOnly);
     return YES;
 }
 @end
