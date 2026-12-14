@@ -149,7 +149,7 @@ inline void SnapToGlobal(float& fx, float& fy, float gx, float gy, float tol) {
 inline void FlowInterpolateRGBA(const uint8_t* a, const uint8_t* b, int w, int h, int astride, int bstride,
                                 const float* fab, int abw, int abh, int abstride, float g01x, float g01y,
                                 const float* fba, int baw, int bah, int bastride, float g10x, float g10y,
-                                float snapTol, float sign, float t, uint8_t* dst, int dstride) {
+                                float snapTol, float occlRange, float sign, float t, uint8_t* dst, int dstride) {
     const float abfx = (float)abw / (float)w, abfy = (float)abh / (float)h, abvx = (float)w / (float)abw, abvy = (float)h / (float)abh;
     const float bafx = (float)baw / (float)w, bafy = (float)bah / (float)h, bavx = (float)w / (float)baw, bavy = (float)h / (float)bah;
     const float maxMove = 0.2f * (float)std::max(w, h);
@@ -179,7 +179,7 @@ inline void FlowInterpolateRGBA(const uint8_t* a, const uint8_t* b, int w, int h
             SampleRGBA(b, w, h, bstride, (float)x + t1x, (float)y + t1y, cb);
             // Both samples should show the same thing. If not, the pixel is occluded in one frame: trust the nearer frame.
             const float diff = std::fabs(LumaOf(ca) - LumaOf(cb));
-            const float conf = std::min(std::max(1.f - (diff - 8.f) / 40.f, 0.f), 1.f);
+            const float conf = std::min(std::max(1.f - (diff - 8.f) / occlRange, 0.f), 1.f);
             const float* nearest = t < 0.5f ? ca : cb;
             for (int c = 0; c < 4; c++) {
                 const float mix = (1.f - t) * ca[c] + t * cb[c];
@@ -231,7 +231,7 @@ inline void FlowInterpolateRGBA(const uint8_t* a, const uint8_t* b, int w, int h
 }
 
 + (BOOL)interpolate:(CVPixelBufferRef)a b:(CVPixelBufferRef)b flowAB:(CVPixelBufferRef)flowAB flowBA:(CVPixelBufferRef)flowBA
-               sign:(float)sign t:(float)t output:(CVPixelBufferRef)output {
+               sign:(float)sign t:(float)t smooth:(float)smooth edge:(float)edge output:(CVPixelBufferRef)output {
     if (CVPixelBufferGetPixelFormatType(flowAB) != kCVPixelFormatType_TwoComponent32Float ||
         CVPixelBufferGetPixelFormatType(flowBA) != kCVPixelFormatType_TwoComponent32Float ||
         CVPixelBufferGetPixelFormatType(a) != kCVPixelFormatType_32BGRA || CVPixelBufferGetPixelFormatType(b) != kCVPixelFormatType_32BGRA ||
@@ -254,7 +254,8 @@ inline void FlowInterpolateRGBA(const uint8_t* a, const uint8_t* b, int w, int h
     FlowInterpolateRGBA((const uint8_t *)CVPixelBufferGetBaseAddress(a), (const uint8_t *)CVPixelBufferGetBaseAddress(b), ow, oh,
                         (int)CVPixelBufferGetBytesPerRow(a), (int)CVPixelBufferGetBytesPerRow(b),
                         pab, abw, abh, abs_, g1x, g1y, pba, baw, bah, bas_, g2x, g2y,
-                        0.003f * (float)std::max(ow, oh), sign, std::min(std::max(t, 0.f), 1.f),
+                        0.003f * (float)std::max(ow, oh) * (0.25f + 1.5f * std::min(std::max(smooth, 0.f), 1.f)),
+                        60.f - 40.f * std::min(std::max(edge, 0.f), 1.f), sign, std::min(std::max(t, 0.f), 1.f),
                         (uint8_t *)CVPixelBufferGetBaseAddress(output), (int)CVPixelBufferGetBytesPerRow(output));
     CVPixelBufferUnlockBaseAddress(output, 0);
     CVPixelBufferUnlockBaseAddress(flowBA, kCVPixelBufferLock_ReadOnly);
