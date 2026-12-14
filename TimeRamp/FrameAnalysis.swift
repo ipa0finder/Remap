@@ -47,6 +47,14 @@ final class FrameAnalysis {
         hists.append(Self.histogram(s))
     }
 
+    /// Share of frames that are held copies of the previous frame. Anime drawn on 2s/3s sits around 0.33 to 0.67.
+    var heldFrameRatio: Double {
+        guard frameCount > 1 else { return 0 }
+        var held = 0
+        for i in 1..<frameCount where runStart[i] != i { held += 1 }
+        return Double(held) / Double(frameCount - 1)
+    }
+
     /// Call once after the last append.
     func finish() {
         let n = sigs.count
