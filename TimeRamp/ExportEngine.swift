@@ -14,6 +14,7 @@ struct ExportOptions {
     var sceneCuts = true
     var cutSensitivity = 0.15            // mean luma delta that counts as a hard cut
     var dedupe = false                   // anime on 2s/3s: stretch interpolation across unique frames
+    var panLock = true                   // camera pans are shifted as one rigid layer (no RIFE wobble on lines)
     var autoDedupe = true                // switch de-duplication on by itself when the clip is drawn on 2s/3s
     var dupThreshold = 0.004
     var aiOnlyWhenSlow = true            // frames that already land on a new source frame use that frame, no synthesis
@@ -526,6 +527,8 @@ final class ExportJob: ObservableObject {
         var blurSign: Float?
         var blurAttempts = 0
         var flowFrames = 0
+        var panFrames = 0
+        var ipPan = false
         var ipKey: Int64 = -1
         var ipAB: CVPixelBuffer?
         var ipBA: CVPixelBuffer?
@@ -534,7 +537,10 @@ final class ExportJob: ObservableObject {
         var flowKey: Int64 = -1
         var flowBuf: CVPixelBuffer?
         var scaledCache: [Int: CVPixelBuffer] = [:]
-        let scaler = Downscaler(srcW: w, srcH: h, maxSide: opts.blurHD ? 960 : 480)
+        // Flow size follows quality. Flow at 480 px and below smears thin line art into wobble; Max uses near full size.
+        let flowSide = opts.blurHD ? 1280 : (opts.quality == .max ? 960 : (opts.quality == .balanced ? 720 : 560))
+        let flowHigh = opts.blurHD || opts.quality == .max
+        let scaler = Downscaler(srcW: w, srcH: h, maxSide: flowSide)
 
         func newOutBuffer() -> CVPixelBuffer? {
             var dst: CVPixelBuffer?
@@ -550,6 +556,26 @@ final class ExportJob: ObservableObject {
                 for k in stale { scaledCache[k] = nil }
             }
             return out
+        }
+
+        // Flow A->B and B->A for one source pair, computed once on small copies and reused for every output frame in the pair.
+        func loadPairFlows(_ ia: Int, _ fa: CVPixelBuffer, _ ib: Int, _ fb: CVPixelBuffer) {
+            let key = (Int64(ia) << 32) | Int64(ib)
+            if key == ipKey { return }
+            ipKey = key
+            let sa = scaledFrame(ia, fa)
+            let sb = scaledFrame(ib, fb)
+            ipAB = VisionFlow.flow(from: sa, to: sb, high: flowHigh)
+            ipBA = VisionFlow.flow(from: sb, to: sa, high: flowHigh)
+            ipPan = false
+            if let f = ipAB {
+                ipSign = MotionBlurKit.flowSign(fromA: sa, b: sb, flow: f)
+                var gx: Float = 0, gy: Float = 0, cov: Float = 0
+                if MotionBlurKit.globalMotion(f, x: &gx, y: &gy, coverage: &cov) {
+                    // A real camera move that nearly every pixel follows: treat the pair as a rigid pan.
+                    ipPan = cov >= 0.8 && (gx * gx + gy * gy).squareRoot() >= 0.004 * Float(CVPixelBufferGetWidth(f))
+                }
+            }
         }
 
         for n in 0..<total {
@@ -584,22 +610,23 @@ final class ExportJob: ObservableObject {
                 guard let dstBuf = newOutBuffer() else { throw ExportError(message: "Could not allocate an output frame") }
                 var done = false
                 let synthStart = Date()
-                if let r = rife, !rifeFailed {
+                if opts.panLock && (opts.mode == .rife || opts.mode == .anime) {
+                    // Camera pans: RIFE re-draws the picture and bends thin lines. When the whole frame moves together, shift it rigidly instead.
+                    loadPairFlows(plan.a, fa, plan.b, fb)
+                    if ipPan, let f1 = ipAB, let f2 = ipBA,
+                       MotionBlurKit.interpolate(fa, b: fb, flowAB: f1, flowBA: f2, sign: ipSign, t: Float(plan.t), output: dstBuf) {
+                        done = true
+                        panFrames += 1
+                    }
+                }
+                if !done, let r = rife, !rifeFailed {
                     r.pairKey = (Int64(plan.a) << 32) | Int64(plan.b)
                     do { try r.interpolate(from: fa, to: fb, t: plan.t, output: dstBuf); done = true; aiFrames += 1 }
                     catch { rifeFailed = true; rifeError = error.localizedDescription }
                 }
                 if !done && opts.mode == .flow {
-                    // Pure optical-flow interpolation: flow A->B and B->A once per source pair (small copies), then warp both neighbours.
-                    let key = (Int64(plan.a) << 32) | Int64(plan.b)
-                    if key != ipKey {
-                        ipKey = key
-                        let sa = scaledFrame(plan.a, fa)
-                        let sb = scaledFrame(plan.b, fb)
-                        ipAB = VisionFlow.flow(from: sa, to: sb, high: opts.blurHD)
-                        ipBA = VisionFlow.flow(from: sb, to: sa, high: opts.blurHD)
-                        if let f = ipAB { ipSign = MotionBlurKit.flowSign(fromA: sa, b: sb, flow: f) }
-                    }
+                    // Pure optical-flow interpolation: flow once per source pair, then warp both neighbours.
+                    loadPairFlows(plan.a, fa, plan.b, fb)
                     if let f1 = ipAB, let f2 = ipBA,
                        MotionBlurKit.interpolate(fa, b: fb, flowAB: f1, flowBA: f2, sign: ipSign, t: Float(plan.t), output: dstBuf) {
                         done = true
@@ -629,7 +656,7 @@ final class ExportJob: ObservableObject {
                         flowKey = key
                         let sa = scaledFrame(c, fc)
                         let sb = scaledFrame(nb, fn)
-                        flowBuf = VisionFlow.flow(from: sa, to: sb, high: opts.blurHD)
+                        flowBuf = VisionFlow.flow(from: sa, to: sb, high: flowHigh)
                         if blurSign == nil, let fl = flowBuf { blurSign = MotionBlurKit.flowSign(fromA: sa, b: sb, flow: fl) }
                     }
                     if let fl = flowBuf, let blurred = newOutBuffer() {
@@ -668,10 +695,10 @@ final class ExportJob: ObservableObject {
         writer.finishWriting { sem.signal() }
         sem.wait()
         guard writer.status == .completed else { throw writer.error ?? ExportError(message: "Export failed") }
-        var summaryText = "\(aiFrames) AI frames, \(flowFrames) optical-flow frames, \(blendFrames) blended, \(heldFrames) original"
+        var summaryText = "\(aiFrames) AI frames, \(panFrames) pan-locked frames, \(flowFrames) optical-flow frames, \(blendFrames) blended, \(heldFrames) original"
         if opts.motionBlur { summaryText += " · motion blur on \(blurFrames) frames (applied on top)" }
         if opts.motionBlur && blurFrames == 0 { summaryText += " · blur did not run: no motion found or optical flow failed" }
-        if aiFrames + flowFrames + blendFrames + blurFrames == 0 {
+        if aiFrames + panFrames + flowFrames + blendFrames + blurFrames == 0 {
             summaryText += " · Nothing needed synthesis (speed 1x, frame rate unchanged). Slow the graph, pick 2x/4x/60, or turn on De-duplicate for anime on 2s."
         }
         if useDedupe && !opts.dedupe { summaryText += " · \(Int(heldRatio * 100))% held frames (anime on 2s/3s): de-duplicated automatically" }
