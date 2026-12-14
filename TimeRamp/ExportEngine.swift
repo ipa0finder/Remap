@@ -14,6 +14,7 @@ struct ExportOptions {
     var sceneCuts = true
     var cutSensitivity = 0.15            // mean luma delta that counts as a hard cut
     var dedupe = false                   // anime on 2s/3s: stretch interpolation across unique frames
+    var autoDedupe = true                // switch de-duplication on by itself when the clip is drawn on 2s/3s
     var dupThreshold = 0.004
     var aiOnlyWhenSlow = true            // frames that already land on a new source frame use that frame, no synthesis
     var includeAudio = true              // audio follows the retiming: reversed, frozen (silent) and speed-changed like the video
@@ -438,6 +439,20 @@ final class ExportJob: ObservableObject {
         let mapper = SpeedCurveMapper(curve: curve, timeline: timeline, sourceDuration: duration, sourceFPS: srcFPS, outputFPS: outFPS)
         let total = mapper.outputFrameCount
         let shutter = opts.shutterAngle / 360
+        // Anime is drawn on 2s/3s: each drawing is held for 2-3 source frames. Interpolating every source interval on its own then moves
+        // only during every other interval, which looks like stutter. When many frames are held, interpolate drawing to drawing instead.
+        let heldRatio = analysis.heldFrameRatio
+        let useDedupe = opts.dedupe || (opts.autoDedupe && heldRatio > 0.2)
+        // What the time map really does, so a curve that has no effect shows up in the export summary.
+        var minSpeed = Double.infinity, maxSpeed = 0.0
+        var probe = 0
+        while probe + 6 < total {
+            let sp = abs(mapper.sample(probe + 6).sourceTime - mapper.sample(probe).sourceTime) / (6.0 / outFPS)
+            minSpeed = min(minSpeed, sp); maxSpeed = max(maxSpeed, sp)
+            probe += 6
+        }
+        if !minSpeed.isFinite { minSpeed = 1; maxSpeed = 1 }
+        let curveOn = timeline.pieces.contains { $0.ease != nil }
 
         var rife: RIFEInterpolator?
         var note = ""
@@ -446,8 +461,10 @@ final class ExportJob: ObservableObject {
             let dir = Bundle.main.resourceURL!.appendingPathComponent("Models").path
             do {
                 rife = try RIFEInterpolator(model: RIFEModelKind(rawValue: opts.mode == .anime ? 1 : 0)!, directory: dir, useGPU: opts.useGPU && RIFEInterpolator.gpuAvailable())
-                rife?.flowDivisor = opts.quality == .max ? 1 : (opts.quality == .balanced ? 2 : 4)
-                rife?.animeDepth = opts.quality == .max ? 2 : 1
+                // Flow at half or quarter size smears thin line art, which reads as warping. Full size up to about 1080p unless "fast" is picked.
+                let bigFrame = w * h > 2_200_000
+                rife?.flowDivisor = opts.quality == .max ? 1 : (opts.quality == .balanced ? (bigFrame ? 2 : 1) : 2)
+                rife?.animeDepth = opts.quality == .fast ? 2 : 3
             } catch {
                 note = " (\(error.localizedDescription), using blend)"
             }
@@ -459,7 +476,7 @@ final class ExportJob: ObservableObject {
         var blurNeeded = 0
         for n in 0..<total {
             let s = mapper.sample(n)
-            let p = analysis.plan(position: s.sourcePos, dedupe: opts.dedupe, sceneCuts: opts.sceneCuts)
+            let p = analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts)
             let st = abs(mapper.sample(n + 1).sourcePos - s.sourcePos)
             if opts.motionBlur && st > 0.02 { blurNeeded += 1 }
             if !p.needsInterpolation || (opts.aiOnlyWhenSlow && st >= 0.999) { countedPlan = nil; continue }
@@ -538,7 +555,7 @@ final class ExportJob: ObservableObject {
         for n in 0..<total {
             try checkCancel()
             let s = mapper.sample(n)
-            var plan = analysis.plan(position: s.sourcePos, dedupe: opts.dedupe, sceneCuts: opts.sceneCuts)
+            var plan = analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts)
             // Source frames advanced per output frame (absolute: reverse counts too). About 1 or more means every output frame lands on a new source frame.
             let signedStep = mapper.sample(n + 1).sourcePos - s.sourcePos
             let step = abs(signedStep)
@@ -657,6 +674,10 @@ final class ExportJob: ObservableObject {
         if aiFrames + flowFrames + blendFrames + blurFrames == 0 {
             summaryText += " · Nothing needed synthesis (speed 1x, frame rate unchanged). Slow the graph, pick 2x/4x/60, or turn on De-duplicate for anime on 2s."
         }
+        if useDedupe && !opts.dedupe { summaryText += " · \(Int(heldRatio * 100))% held frames (anime on 2s/3s): de-duplicated automatically" }
+        let tmOut = String(format: "%.1f", mapper.outputDuration), tmIn = String(format: "%.1f", duration)
+        let tmLo = String(format: "%.2f", minSpeed), tmHi = String(format: "%.2f", maxSpeed)
+        summaryText += " · timing \(tmIn)s → \(tmOut)s, speed \(tmLo)–\(tmHi)×" + (curveOn ? " (curve on)" : "")
         summaryText += opts.includeAudio ? (audio != nil ? " · audio on" : " · no audio track") : " · audio off"
         if rifeFailed { summaryText += " · AI failed: \(rifeError)" }
         summaryText += note
