@@ -48,7 +48,8 @@ struct ExportSheet: View {
                         Slider(value: Binding(get: { 0.45 - opts.cutSensitivity }, set: { opts.cutSensitivity = 0.45 - $0 }), in: 0.05...0.40).tint(Theme.cyan)
                     }
                 }
-                toggle("De-duplicate frames", $opts.dedupe, "For anime on 2s/3s: interpolate across unique frames")
+                toggle("Auto-detect held frames", $opts.autoDedupe, "Anime drawn on 2s/3s is de-duplicated automatically. This removes the stutter.")
+                toggle("De-duplicate frames", $opts.dedupe, "Force it on even if no held frames are detected")
                 toggle("Skip AI when speeding up", $opts.aiOnlyWhenSlow, "Fast parts use the nearest source frame. Raising the frame rate still uses AI.")
                 toggle("Include audio", $opts.includeAudio, "Follows the edit: reversed, silent on freezes, pitch follows speed.")
                 toggle("Motion blur", $opts.motionBlur, "Optical-flow blur: each pixel is smeared along its own motion, like Node Video's Motion Blur.")
