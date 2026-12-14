@@ -119,6 +119,106 @@ def test_tangent_link():
         print(f"  drag handle {which}: speed before join {a:.4f}, after join {b:.4f} source/s")
         assert abs(a - b) < 0.01 * max(abs(a), abs(b)), "speed must be continuous through the shared keyframe"
 
+
+# ---------------------------------------------------------------- bug 1: stutter on anime drawn on 2s, and the held-frame auto-detect
+def build_runs(drawing_ids):
+    n = len(drawing_ids)
+    run_start = [0] * n
+    for i in range(1, n):
+        run_start[i] = run_start[i - 1] if drawing_ids[i] == drawing_ids[i - 1] else i
+    next_run = [n] * n
+    nxt = n
+    for i in range(n - 1, -1, -1):
+        next_run[i] = nxt
+        if run_start[i] == i: nxt = i
+    return run_start, next_run
+
+def plan_value(pos, drawing_ids, motion, dedupe):
+    """Mirror of FrameAnalysis.plan + 'synthesize frame t between a and b': returns the object position the output frame shows."""
+    n = len(drawing_ids); last = n - 1
+    run_start, next_run = build_runs(drawing_ids)
+    p = min(max(pos, 0), last); i0 = int(math.floor(p))
+    if i0 >= last: return motion[drawing_ids[last]]
+    a, b, t = i0, i0 + 1, p - i0
+    if dedupe:
+        a, b = run_start[i0], next_run[i0]
+        if b >= n: return motion[drawing_ids[a]]
+        t = (p - a) / (b - a)
+    return motion[drawing_ids[a]] * (1 - t) + motion[drawing_ids[b]] * t
+
+def test_dedupe_removes_stutter():
+    n = 120
+    ids = [i // 2 for i in range(n)]                 # anime on 2s: every drawing held for two source frames
+    motion = {d: float(d) for d in set(ids)}         # each new drawing moves the object by 1 unit
+    run_start, _ = build_runs(ids)
+    held = sum(1 for i in range(1, n) if run_start[i] != i) / (n - 1)
+    assert 0.45 < held < 0.55, held                  # auto-detect threshold is 0.2, so 2s/3s anime always trips it
+    pos = [i * 0.4 for i in range(int((n - 3) / 0.4))]          # 24 -> 60 fps
+    def steps(dedupe):
+        v = [plan_value(p, ids, motion, dedupe) for p in pos]
+        return np.diff(v)
+    raw, dd = steps(False), steps(True)
+    print(f"  motion per output frame: std without de-dup {raw.std():.4f}, with de-dup {dd.std():.4f}")
+    assert dd.std() < 0.12 * raw.std(), "de-duplication must make the motion evenly spaced"
+    assert (raw == 0).mean() > 0.3 and (dd <= 1e-9).mean() < 0.02, "no more held output frames"
+
+# ---------------------------------------------------------------- bug 1b: anime model timing grid (RIFEInterpolator.mm AnimeGrid)
+def anime_blend(t, depth=3):
+    """Returns the (grid index, weight) pairs used for output time t: only two grid frames 1/K apart are ever blended."""
+    K = 1 << depth
+    kf = min(max(t, 0), 1) * K; k0 = math.floor(kf); w = kf - k0
+    if w < 0.12: return [(k0, 1.0)]
+    if w > 0.88: return [(k0 + 1, 1.0)]
+    return [(k0, 1 - w), (k0 + 1, w)]
+
+def test_anime_grid_has_no_wide_crossfades():
+    K = 8
+    for i in range(0, 1001):
+        t = i / 1000
+        parts = anime_blend(t)
+        ks = [k for k, _ in parts]
+        assert max(ks) - min(ks) <= 1, "never blend frames more than one grid step (1/8 of the interval) apart"
+        eff = sum(k / K * w for k, w in parts)
+        assert abs(eff - t) <= 0.0625 + 1e-9, "time error stays under 1/16 of a source interval"
+    # the old depth-1 path blended frame A with the midpoint for t in (0, 0.5): a 50% apart cross-fade
+    assert max(abs(k1 - k0) for k0, k1 in [(0, 4)]) == 4
+
+def anime_grid_calls(ks, K=8):
+    """How many AnimeMid network runs are needed to serve every grid index in ks (each grid frame is built once)."""
+    have = set(); calls = 0
+    def build(k):
+        nonlocal calls
+        if k <= 0 or k >= K or k in have: return
+        step = k & -k
+        build(k - step); build(k + step)
+        have.add(k); calls += 1
+    for k in ks: build(k)
+    return calls
+
+def test_anime_grid_cost_is_bounded():
+    assert anime_grid_calls([4]) == 1
+    assert anime_grid_calls(range(1, 8)) == 7
+    assert anime_grid_calls([3, 4]) == 3                # 3 needs 2 and 4; 2 needs 4
+
+# ---------------------------------------------------------------- bug 2: a curve must change the timing (SpeedCurveMapper ease path)
+def mapper_source_time(ease, dur, source_dur, T):
+    u = ease_eval(ease, min(max(T / dur, 0), 1))
+    return min(max(u, 0), 1) * source_dur
+
+def test_curve_changes_timing_and_is_monotonic():
+    # Premade "Graph 2" from the video: fast start, slow end
+    e = dict(x1=0.27, y1=0.83, x2=0.33, y2=0.73)
+    dur, src = 7.7, 7.7
+    ts = np.linspace(0, dur, 400)
+    st = np.array([mapper_source_time(e, dur, src, t) for t in ts])
+    assert np.all(np.diff(st) >= -1e-9), "no backwards jumps for a monotonic graph"
+    lin = ts.copy()
+    assert np.abs(st - lin).max() > 1.0, "the curve must visibly move the timing away from 1x"
+    speed = np.diff(st) / np.diff(ts)
+    print(f"  Graph 2 over {dur}s: speed ranges {speed.min():.2f}x to {speed.max():.2f}x (a flat 1x export would be 1.00x to 1.00x)")
+    assert speed.max() > 2.0 and speed.min() < 0.5
+    assert abs(st[0]) < 1e-6 and abs(st[-1] - src) < 1e-3, "starts at the first frame, ends on the last"
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
