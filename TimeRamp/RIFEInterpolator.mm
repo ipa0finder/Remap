@@ -316,6 +316,20 @@ bool AnimeMid(ncnn::Net& flowNet, ncnn::Net& ctxNet, ncnn::Net& fusionNet,
     return ex.extract("output", out) == 0;
 }
 
+// Grid frame k of K between A and B (k = 1...K-1): the midpoint of its two parents k -/+ lowbit(k), built recursively and cached.
+bool AnimeGrid(ncnn::Net& f, ncnn::Net& c, ncnn::Net& u, const ncnn::Mat& A, const ncnn::Mat& B,
+               std::vector<ncnn::Mat>& mids, std::vector<char>& have, int k, int K) {
+    if (k <= 0 || k >= K || have[k]) return true;
+    const int step = k & -k;
+    const int lo = k - step, hi = k + step;
+    if (!AnimeGrid(f, c, u, A, B, mids, have, lo, K) || !AnimeGrid(f, c, u, A, B, mids, have, hi, K)) return false;
+    const ncnn::Mat& x = lo == 0 ? A : mids[lo];
+    const ncnn::Mat& y = hi == K ? B : mids[hi];
+    if (!AnimeMid(f, c, u, x, y, mids[k])) return false;
+    have[k] = 1;
+    return true;
+}
+
 // RIFE v4 at reduced cost: run the network on 1/f-size copies, take its final flow + mask, and do the last warp/blend at full size.
 // Blob "186" is the 4-channel flow (img0 -> 0,1; img1 -> 2,3) and "191" the sigmoid mask of the last stage of this graph.
 bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, float t, int f, ncnn::Mat& out) {
@@ -360,8 +374,9 @@ bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, fl
     ncnn::Net _fusion;
     RIFEModelKind _kind;
     int64_t _cacheKey;
-    ncnn::Mat _inA, _inB, _m50, _m25, _m75;
-    bool _h50, _h25, _h75;
+    ncnn::Mat _inA, _inB;
+    std::vector<ncnn::Mat> _mids;       // frames at k / K between a and b, K = 2^depth, filled on demand
+    std::vector<char> _have;
 }
 
 + (BOOL)gpuAvailable {
@@ -437,41 +452,39 @@ bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, fl
             }
         }
     } else {
-        // Midpoint-only model. Midpoints (0.5, 0.25, 0.75) are computed once per frame pair and reused for every output frame in it.
+        // Midpoint-only model. Frames sit on a grid of K = 2^depth steps between a and b; each grid frame is the true midpoint of its two
+        // parents, computed once per frame pair and reused for every output frame in it. An output time between two grid frames blends only
+        // those two neighbours (1/K apart), so there is no visible double image and the time still moves smoothly.
+        const int depth = (int)std::min<NSInteger>(std::max<NSInteger>(_animeDepth, 1), 3);
+        const int K = 1 << depth;
         const bool fresh = (_pairKey < 0) || (_pairKey != _cacheKey);
         if (fresh) {
             _cacheKey = _pairKey;
             _inA = PrepareInput(a, wp, hp);
             _inB = PrepareInput(b, wp, hp);
-            _h50 = _h25 = _h75 = false;
+            _mids.assign(K + 1, ncnn::Mat());
+            _have.assign(K + 1, 0);
+        } else if ((int)_mids.size() != K + 1) {
+            _mids.assign(K + 1, ncnn::Mat());
+            _have.assign(K + 1, 0);
         }
-        auto mid = [&](const ncnn::Mat& x, const ncnn::Mat& y, ncnn::Mat& m, bool& have) -> bool {
-            if (have) return true;
-            if (!AnimeMid(_flow, _ctx, _fusion, x, y, m)) return false;
-            have = true;
+        auto at = [&](int k, ncnn::Mat& o) -> bool {
+            if (k <= 0) { o = _inA; return true; }
+            if (k >= K) { o = _inB; return true; }
+            if (!AnimeGrid(_flow, _ctx, _fusion, _inA, _inB, _mids, _have, k, K)) return false;
+            o = _mids[k];
             return true;
         };
-        bool ok = mid(_inA, _inB, _m50, _h50);
-        if (ok) {
-            if (std::fabs(t - 0.5f) < 0.03f) {
-                res = _m50;
-            } else if (_animeDepth < 2) {
-                if (t < 0.5f) LerpMat(_inA, _m50, t / 0.5f, res); else LerpMat(_m50, _inB, (t - 0.5f) / 0.5f, res);
-            } else if (t < 0.5f) {
-                ok = mid(_inA, _m50, _m25, _h25);
-                if (ok) {
-                    if (std::fabs(t - 0.25f) < 0.03f) res = _m25;
-                    else if (t < 0.25f) LerpMat(_inA, _m25, t / 0.25f, res);
-                    else LerpMat(_m25, _m50, (t - 0.25f) / 0.25f, res);
-                }
-            } else {
-                ok = mid(_m50, _inB, _m75, _h75);
-                if (ok) {
-                    if (std::fabs(t - 0.75f) < 0.03f) res = _m75;
-                    else if (t < 0.75f) LerpMat(_m50, _m75, (t - 0.5f) / 0.25f, res);
-                    else LerpMat(_m75, _inB, (t - 0.75f) / 0.25f, res);
-                }
-            }
+        const float kf = std::min(std::max(t, 0.f), 1.f) * (float)K;
+        const int k0 = (int)std::floor(kf);
+        const float wgt = kf - (float)k0;
+        bool ok;
+        if (wgt < 0.12f) ok = at(k0, res);
+        else if (wgt > 0.88f) ok = at(k0 + 1, res);
+        else {
+            ncnn::Mat m0, m1;
+            ok = at(k0, m0) && at(k0 + 1, m1);
+            if (ok) LerpMat(m0, m1, wgt, res);
         }
         if (!ok) {
             if (error) *error = RIFEErr(@"RIFE anime inference failed");
