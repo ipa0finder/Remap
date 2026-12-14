@@ -16,6 +16,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Each pixel is pulled from both neighbours along the flow; where the two disagree (occlusion, bad flow) the nearer frame wins.
 + (BOOL)interpolate:(CVPixelBufferRef)a b:(CVPixelBufferRef)b flowAB:(CVPixelBufferRef)flowAB flowBA:(CVPixelBufferRef)flowBA
                sign:(float)sign t:(float)t output:(CVPixelBufferRef)output;
+
+/// The camera move hidden in a flow field: median vector in flow-grid pixels, and the share of vectors that agree with it (1 = a rigid pan).
++ (BOOL)globalMotion:(CVPixelBufferRef)flow x:(float *)gx y:(float *)gy coverage:(float *)coverage;
 @end
 
 NS_ASSUME_NONNULL_END
