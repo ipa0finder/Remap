@@ -164,6 +164,19 @@ final class PlayerModel: ObservableObject {
         updateSpeed()
     }
 
+    /// Output length and the slowest / fastest source speed of the edited timeline: the same map the preview plays and the export follows.
+    func timingSummary() -> (out: Double, lo: Double, hi: Double)? {
+        guard let m = currentMapper(), m.outputDuration > 0 else { return nil }
+        var lo = Double.infinity, hi = 0.0, t = 0.0
+        let step = max(0.02, m.outputDuration / 200)
+        while t + step <= m.outputDuration + 1e-9 {
+            let v = abs(m.sourceTime(atOutputTime: t + step) - m.sourceTime(atOutputTime: t)) / step
+            lo = min(lo, v); hi = max(hi, v); t += step
+        }
+        if !lo.isFinite { lo = 1; hi = 1 }
+        return (m.outputDuration, lo, hi)
+    }
+
     func toggle() { playing ? pause() : play() }
 
     func play() {
