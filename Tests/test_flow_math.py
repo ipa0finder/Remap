@@ -311,6 +311,35 @@ def test_flow_controls_are_monotonic():
     assert snap_tol(0.0) < snap_tol(0.5) < snap_tol(1.0), "more smoothing = more flow pulled onto the camera move"
     assert abs(snap_tol(0.5) - 0.003 * 1440) < 1e-9, "the default smoothing keeps the old tolerance"
 
+# ---------------------------------------------------------------- the screenshot scenario + export cost model
+def timing_summary(e, seconds, source):
+    """Mirror of PlayerModel.timingSummary: output length and slowest / fastest source speed."""
+    step = max(0.02, seconds / 200); lo, hi, t = 1e9, 0.0, 0.0
+    while t + step <= seconds + 1e-9:
+        v = abs(mapper_source_time(e, seconds, source, t + step) - mapper_source_time(e, seconds, source, t)) / step
+        lo, hi, t = min(lo, v), max(hi, v), t + step
+    return seconds, lo, hi
+
+def test_stretched_curve_is_not_one_times():
+    e = dict(x1=0.23, y1=0.40, x2=0.0, y2=0.93)         # the curve in the Twixtor screenshot
+    out, lo, hi = timing_summary(e, 7.7, 0.8)           # 0.8 s clip stretched to 7.7 s
+    frames = int(out * 29.58)
+    print(f"  0.8 s clip over 7.7 s: speed {lo:.2f}x to {hi:.2f}x, {frames} output frames (a flat export would say 1.00x and 23 frames)")
+    assert frames == 227 and hi < 1.0 and lo < hi and not (abs(lo - 1) < 0.02 and abs(hi - 1) < 0.02)
+
+def rife_div(quality, w, h):
+    mp = w * h / 1e6
+    return 1 if quality == "max" else ((2 if mp > 1.2 else 1) if quality == "balanced" else (4 if mp > 3.0 else (2 if mp > 0.5 else 1)))
+
+def test_rife_work_size_follows_quality():
+    w, h = 1920, 1080
+    work = {q: (w // rife_div(q, w, h)) * (h // rife_div(q, w, h)) for q in ("max", "balanced", "fast")}
+    assert work["max"] == w * h and work["balanced"] * 4 == w * h and work["fast"] * 4 <= w * h
+    assert work["fast"] <= work["balanced"] < work["max"], "each lower quality must do less work per RIFE run"
+    # slow-mo cost: one RIFE run per output frame. 0.8 s at 29.58 fps stretched to 7.7 s = 227 runs
+    runs = 227
+    print(f"  1080p Balanced RIFE work per run: {work['balanced']/1e6:.2f} MP (was {w*h/1e6:.2f} MP), {runs} runs")
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
