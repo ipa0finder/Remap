@@ -47,7 +47,7 @@ final class LivePreviewModel: ObservableObject {
             self?.rendering = false
             self?.note = e
         }.store(in: &bag)
-        j.start(url: url, curve: curve, timeline: timeline, options: o)
+        j.start(url: url, curve: curve, timeline: timeline, options: o, qos: .utility)
     }
 
     private func play(_ u: URL) {
