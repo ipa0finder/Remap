@@ -96,7 +96,7 @@ struct FlowframesPage: View {
             exportLabel("Quality")
             SegmentedChips(options: ExportOptions.Quality.allCases.map { ($0.rawValue, $0) }, selection: $opts.quality)
             Text(exportQualityNote(opts.quality)).font(.system(size: 11)).opacity(0.5)
-            ExportToggle(title: "Use GPU", isOn: $opts.useGPU, sub: "Much faster. Experimental in this build.")
+            ExportToggle(title: "Use GPU (experimental)", isOn: $opts.useGPU, sub: "Only in the GPU build, and usually SLOWER than CPU on this app. Leave off unless you are testing.")
         }
     }
 
