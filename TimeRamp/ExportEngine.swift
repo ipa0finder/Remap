@@ -397,12 +397,12 @@ final class ExportJob: ObservableObject {
     }
 
     /// Main thread. The curve and timeline are copied so later edits can't race the render.
-    func start(url: URL, curve: SpeedCurve, timeline: Timeline, options: ExportOptions) {
+    func start(url: URL, curve: SpeedCurve, timeline: Timeline, options: ExportOptions, qos: DispatchQoS.QoSClass = .userInitiated) {
         let snap = SpeedCurve(); snap.keys = curve.keys
         let tl = timeline.copy()
         running = true; resultURL = nil; errorText = nil; progress = 0; status = "Analyzing…"
         lock.lock(); cancelled = false; lock.unlock()
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: qos).async {
             do {
                 let out = try self.run(url: url, curve: snap, timeline: tl, opts: options)
                 DispatchQueue.main.async { self.resultURL = out; self.running = false; self.status = "Done" }
@@ -477,6 +477,7 @@ final class ExportJob: ObservableObject {
         }
         if !minSpeed.isFinite { minSpeed = 1; maxSpeed = 1 }
         let curveOn = timeline.pieces.contains { $0.ease != nil }
+        post(0.05, "Time map: \(String(format: "%.1f", duration))s → \(String(format: "%.1f", mapper.outputDuration))s, \(count) frames to render, speed \(String(format: "%.2f", minSpeed))–\(String(format: "%.2f", maxSpeed))× · pieces: \(timeline.describe())")
 
         var rife: RIFEInterpolator?
         var note = ""
@@ -485,10 +486,14 @@ final class ExportJob: ObservableObject {
             let dir = Bundle.main.resourceURL!.appendingPathComponent("Models").path
             do {
                 rife = try RIFEInterpolator(model: RIFEModelKind(rawValue: opts.mode == .anime ? 1 : 0)!, directory: dir, useGPU: opts.useGPU && RIFEInterpolator.gpuAvailable())
-                // Flow at half or quarter size smears thin line art, which reads as warping. Full size up to about 1080p unless "fast" is picked.
-                let bigFrame = w * h > 2_200_000
-                rife?.flowDivisor = opts.quality == .max ? 1 : (opts.quality == .balanced ? (bigFrame ? 2 : 1) : 2)
-                rife?.animeDepth = opts.quality == .fast ? 2 : 3
+                // RIFE cost is per output frame and grows with the pixel count, and slow-mo needs one run for EVERY output frame.
+                // Work size is chosen from the frame size: Max = full, Balanced = about 1 MP of flow work, Fast = about a quarter of that.
+                let mp = Double(w * h) / 1_000_000
+                let balancedDiv = mp > 1.2 ? 2 : 1
+                let fastDiv = mp > 3.0 ? 4 : (mp > 0.5 ? 2 : 1)
+                rife?.flowDivisor = opts.quality == .max ? 1 : (opts.quality == .balanced ? balancedDiv : fastDiv)
+                // Anime model: every grid frame is one network run. 3 levels = up to 7 runs per pair, so only Max pays for it.
+                rife?.animeDepth = opts.quality == .max ? 3 : 2
             } catch {
                 note = " (\(error.localizedDescription), using blend)"
             }
@@ -552,6 +557,8 @@ final class ExportJob: ObservableObject {
         var flowFrames = 0
         var panFrames = 0
         var ipPan = false
+        var panKey: Int64 = -1
+        var panHit = false
         var ipKey: Int64 = -1
         var ipAB: CVPixelBuffer?
         var ipBA: CVPixelBuffer?
@@ -561,8 +568,9 @@ final class ExportJob: ObservableObject {
         var flowBuf: CVPixelBuffer?
         var scaledCache: [Int: CVPixelBuffer] = [:]
         // Flow size follows quality. Flow at 480 px and below smears thin line art into wobble; Max uses near full size.
-        let flowSide = opts.blurHD ? 1280 : (opts.quality == .max ? 960 : (opts.quality == .balanced ? 720 : 560))
-        let flowHigh = opts.blurHD || opts.quality == .max
+        let flowSide = opts.blurHD ? 1280 : (opts.quality == .max ? 960 : (opts.quality == .balanced ? 640 : 480))
+        let flowHigh = opts.blurHD                      // Vision's high accuracy is several times slower; only HD flow asks for it
+        let panScaler = Downscaler(srcW: w, srcH: h, maxSide: 320)
         let scaler = Downscaler(srcW: w, srcH: h, maxSide: flowSide)
 
         func newOutBuffer() -> CVPixelBuffer? {
@@ -635,8 +643,20 @@ final class ExportJob: ObservableObject {
                 let synthStart = Date()
                 if opts.panLock && (opts.mode == .rife || opts.mode == .anime) {
                     // Camera pans: RIFE re-draws the picture and bends thin lines. When the whole frame moves together, shift it rigidly instead.
-                    loadPairFlows(plan.a, fa, plan.b, fb)
-                    if ipPan, let f1 = ipAB, let f2 = ipBA,
+                    // Finding out is cheap (one 320 px flow per source pair, cached); the full-size flows are only computed for real pans.
+                    let pkey = (Int64(plan.a) << 32) | Int64(plan.b)
+                    if pkey != panKey {
+                        panKey = pkey
+                        panHit = false
+                        if let sa = panScaler.scaled(fa), let sb = panScaler.scaled(fb), let f = VisionFlow.flow(from: sa, to: sb, high: false) {
+                            var gx: Float = 0, gy: Float = 0, cov: Float = 0
+                            if MotionBlurKit.globalMotion(f, x: &gx, y: &gy, coverage: &cov) {
+                                panHit = cov >= 0.8 && (gx * gx + gy * gy).squareRoot() >= 0.004 * Float(CVPixelBufferGetWidth(f))
+                            }
+                        }
+                    }
+                    if panHit { loadPairFlows(plan.a, fa, plan.b, fb) }
+                    if panHit, ipPan, let f1 = ipAB, let f2 = ipBA,
                        MotionBlurKit.interpolate(fa, b: fb, flowAB: f1, flowBA: f2, sign: ipSign, t: Float(plan.t), smooth: Float(opts.flowSmooth), edge: Float(opts.flowEdge), output: dstBuf) {
                         done = true
                         panFrames += 1
