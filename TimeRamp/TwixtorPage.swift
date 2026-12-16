@@ -80,8 +80,26 @@ struct TwixtorPage: View {
                 SpeedGraphView(curve: curve, progress: $player.progress, selected: $selected, onScrub: { player.seek($0) }, onInteract: { graphBusy = $0 })
                 speedPresetRow
             }
-            Text(String(format: "%.1fs → %.1fs", player.duration > 0 ? player.duration : 10, timeline.outputDuration(curve: curve, source: player.duration > 0 ? player.duration : 10)))
-                .font(.system(size: 12, weight: .semibold)).opacity(0.6)
+            timeMapReadout
+        }
+    }
+
+    /// What the export will follow, read from the same time map the preview plays. A curve that is on must show a speed range that is not 1.00 to 1.00.
+    @ViewBuilder private var timeMapReadout: some View {
+        if let t = player.timingSummary() {
+            let curveOn = timeline.pieces.contains { $0.ease != nil }
+            let frames = Int(t.out * 30)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(String(format: "Time map in use: %.1fs source → %.1fs output, speed %.2f–%.2f×", player.duration, t.out, t.lo, t.hi))
+                    .font(.system(size: 12, weight: .semibold)).foregroundColor(Theme.cyan)
+                Text(timeline.describe()).font(.system(size: 10, weight: .medium)).opacity(0.5)
+                Text(curveOn ? "A curve is on. At the clip's frame rate that is about \(frames) output frames." : "No curve is on: the speed graph is in control.")
+                    .font(.system(size: 11)).opacity(0.55)
+                if curveOn && abs(t.hi - t.lo) < 0.02 && abs(t.hi - 1) < 0.02 {
+                    Text("The curve shows no speed change. Pick a graph with Premade Graphs or drag a handle, then check this line again.")
+                        .font(.system(size: 11, weight: .semibold)).foregroundColor(.orange)
+                }
+            }
         }
     }
 
