@@ -30,6 +30,7 @@ struct ExportOptions: Equatable {
     var previewCenter: Double? = nil     // source position 0...1 to render around, nil = the whole clip
     var previewSeconds = 2.0
     var previewMaxSide = 0               // longest side in pixels, 0 = full size
+    var speedScale = 1.0                 // 0.5 = the whole edit plays twice as long; the project's curve and graph are not changed
 }
 
 private struct ExportError: LocalizedError {
@@ -446,7 +447,7 @@ final class ExportJob: ObservableObject {
 
         let srcFPS = Double(analysis.frameCount) / duration
         let outFPS = opts.outputFPS > 0 ? opts.outputFPS : (opts.outputFPS < 0 ? srcFPS * -opts.outputFPS : srcFPS)
-        let mapper = SpeedCurveMapper(curve: curve, timeline: timeline, sourceDuration: duration, sourceFPS: srcFPS, outputFPS: outFPS)
+        let mapper = SpeedCurveMapper(curve: curve, timeline: timeline, sourceDuration: duration, sourceFPS: srcFPS, outputFPS: outFPS, speedScale: opts.speedScale)
         let total = mapper.outputFrameCount
         // Live preview window: the output frames around the playhead, picked with the same time map the export uses.
         var n0 = 0, n1 = total
