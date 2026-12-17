@@ -88,6 +88,22 @@ final class Timeline: ObservableObject {
     }
     func copy() -> Timeline { let t = Timeline(); t.pieces = pieces; return t }
 
+    /// The one timeline the whole app edits, previews and exports. Home, the editors, the player and the exporter all read this object.
+    static let shared = Timeline()
+
+    /// One line per piece, exactly as the preview and the exporter will read it. Shown on the Twixtor page and in the export status.
+    func describe() -> String {
+        pieces.map { p -> String in
+            let r = String(format: "%.2f-%.2f", p.from, p.to)
+            if p.kind == .freeze { return "freeze \(r) \(String(format: "%.1f", p.seconds))s" }
+            if let e = p.ease {
+                let v = String(format: "%.2f,%.2f,%.2f,%.2f", e.x1, e.y1, e.x2, e.y2)
+                return "play \(r) curve(\(v)\(e.wave != 0 ? " wave" : "")) \(String(format: "%.1f", p.seconds))s"
+            }
+            return "play \(r) speed graph"
+        }.joined(separator: " | ")
+    }
+
     func playIndex(at p: Double) -> Int? {
         pieces.firstIndex { $0.kind == .play && p >= min($0.from, $0.to) - 1e-9 && p <= max($0.from, $0.to) + 1e-9 }
     }
