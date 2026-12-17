@@ -151,7 +151,10 @@ final class PlayerModel: ObservableObject {
 
     private func updateSpeed() {
         guard duration > 0, let m = currentMapper() else { return }
-        let a = max(outTime - 0.03, 0), b = outTime + 0.03
+        // Keep the sampling window inside the clip: the mapper clamps outside times, which read as a fake slowdown at the ends.
+        let window = min(0.06, m.outputDuration)
+        guard window > 0 else { return }
+        let a = min(max(outTime - window / 2, 0), m.outputDuration - window), b = a + window
         speedNow = abs(m.sourceTime(atOutputTime: b) - m.sourceTime(atOutputTime: a)) / (b - a)
     }
 
