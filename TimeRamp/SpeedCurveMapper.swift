@@ -22,11 +22,13 @@ final class SpeedCurveMapper {
         var ease: Ease? = nil
         var dur: Double = 0
     }
+    private let stretch: Double      // export-only even slow-down of the whole edit (1 = none)
     private var segs: [Seg] = []
     private let steps = 2048
 
     /// Call on the main thread: the curve and pieces are snapshotted here, so the mapper is safe on worker queues.
-    init(curve: SpeedCurve, timeline: Timeline, sourceDuration: Double, sourceFPS: Double, outputFPS: Double) {
+    init(curve: SpeedCurve, timeline: Timeline, sourceDuration: Double, sourceFPS: Double, outputFPS: Double, speedScale: Double = 1) {
+        stretch = 1 / max(speedScale, 0.01)
         self.sourceDuration = sourceDuration
         self.sourceFPS = sourceFPS
         self.outputFPS = outputFPS
@@ -60,12 +62,12 @@ final class SpeedCurveMapper {
         }
         if built.isEmpty { built.append(Seg(outStart: 0, play: false, a: 0, b: 0, cum: [])) }
         segs = built
-        outputDuration = t
-        outputFrameCount = max(1, Int((t * outputFPS).rounded(.down)))
+        outputDuration = t * stretch
+        outputFrameCount = max(1, Int((t * stretch * outputFPS).rounded(.down)))
     }
 
     func sourceTime(atOutputTime T: Double) -> Double {
-        let t = min(max(T, 0), outputDuration)
+        let t = min(max(T, 0), outputDuration) / stretch
         var lo = 0, hi = segs.count - 1
         while lo < hi {
             let mid = (lo + hi + 1) / 2
