@@ -19,6 +19,8 @@ final class SpeedCurveMapper {
         let play: Bool
         let a: Double, b: Double
         let cum: [Double]
+        var ease: Ease? = nil
+        var dur: Double = 0
     }
     private var segs: [Seg] = []
     private let steps = 2048
@@ -39,6 +41,12 @@ final class SpeedCurveMapper {
             case .play:
                 let span = abs(p.to - p.from)
                 guard span > 0 else { continue }
+                if let e = p.ease {
+                    let dur = p.seconds > 0 ? p.seconds : sourceDuration * span
+                    built.append(Seg(outStart: t, play: true, a: p.from, b: p.to, cum: [], ease: e, dur: dur))
+                    t += dur
+                    continue
+                }
                 var c = [0.0]
                 c.reserveCapacity(steps + 1)
                 let dt = sourceDuration * span / Double(steps)
@@ -66,6 +74,10 @@ final class SpeedCurveMapper {
         let s = segs[lo]
         guard s.play else { return s.a * sourceDuration }
         let local = t - s.outStart
+        if let e = s.ease {
+            let u = e.eval(s.dur > 0 ? local / s.dur : 1)
+            return min(max(s.a + (s.b - s.a) * u, 0), 1) * sourceDuration
+        }
         var l = 0, h = steps
         while h - l > 1 {
             let m = (l + h) / 2
