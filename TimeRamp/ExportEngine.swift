@@ -2,6 +2,7 @@ import Accelerate
 import AVFoundation
 import CoreVideo
 import Foundation
+import os
 import Vision
 
 struct ExportOptions: Equatable {
@@ -31,6 +32,30 @@ struct ExportOptions: Equatable {
     var previewSeconds = 2.0
     var previewMaxSide = 0               // longest side in pixels, 0 = full size
     var speedScale = 1.0                 // 0.5 = the whole edit plays twice as long; the project's curve and graph are not changed
+}
+
+/// Remembers what the export is doing: shows it on screen when nothing moves, and keeps it if iOS kills the app.
+private final class ExportWatch {
+    static let key = "lastExportStage"
+    private let lock = NSLock()
+    private var stage = "start"
+    private var since = Date()
+    private var timer: DispatchSourceTimer?
+    init(report: @escaping (String) -> Void) {
+        let t = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
+        t.schedule(deadline: .now() + 5, repeating: 5)
+        t.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock(); let s = self.stage; let idle = Date().timeIntervalSince(self.since); self.lock.unlock()
+            if idle >= 15 { report("Stuck \(Int(idle))s at \(s) · \(os_proc_available_memory() / 1_048_576) MB free") }
+        }
+        t.resume(); timer = t
+    }
+    func mark(_ s: String) {
+        lock.lock(); stage = s; since = Date(); lock.unlock()
+        UserDefaults.standard.set("\(s), \(os_proc_available_memory() / 1_048_576) MB free", forKey: Self.key)
+    }
+    func finish() { timer?.cancel(); UserDefaults.standard.removeObject(forKey: Self.key) }
 }
 
 private struct ExportError: LocalizedError {
@@ -482,6 +507,11 @@ final class ExportJob: ObservableObject {
 
         var rife: RIFEInterpolator?
         var note = ""
+        let full = opts.previewCenter == nil
+        if full, let d = UserDefaults.standard.string(forKey: ExportWatch.key) { note = " · last export died at \(d)" }
+        let watch = full ? ExportWatch(report: { m in DispatchQueue.main.async { self.status = m } }) : nil
+        defer { watch?.finish() }
+        watch?.mark("loading model")
         if opts.mode == .rife || opts.mode == .anime {
             // Models are found by content anywhere under Models/, so folder layout does not matter.
             let dir = Bundle.main.resourceURL!.appendingPathComponent("Models").path
@@ -496,7 +526,7 @@ final class ExportJob: ObservableObject {
                 // Anime model: every grid frame is one network run. 3 levels = up to 7 runs per pair, so only Max pays for it.
                 rife?.animeDepth = opts.quality == .max ? 3 : 2
             } catch {
-                note = " (\(error.localizedDescription), using blend)"
+                note += " (\(error.localizedDescription), using blend)"
             }
         }
 
@@ -611,7 +641,9 @@ final class ExportJob: ObservableObject {
         }
 
         for n in n0..<n1 {
+          try autoreleasepool { () throws -> Void in     // free each frame's temporaries now, not at the end of the export
             try checkCancel()
+            watch?.mark("frame \(n - n0 + 1): decode")
             let s = mapper.sample(n)
             var plan = analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts)
             // Source frames advanced per output frame (absolute: reverse counts too). About 1 or more means every output frame lands on a new source frame.
@@ -641,6 +673,7 @@ final class ExportJob: ObservableObject {
                 guard let fb = bufs[plan.b] else { throw ExportError(message: "Decode failed at frame \(plan.b)") }
                 guard let dstBuf = newOutBuffer() else { throw ExportError(message: "Could not allocate an output frame") }
                 var done = false
+                watch?.mark("frame \(n - n0 + 1): synthesis, source \(plan.a)-\(plan.b) t=\(plan.t)")
                 let synthStart = Date()
                 if opts.panLock && (opts.mode == .rife || opts.mode == .anime) {
                     // Camera pans: RIFE re-draws the picture and bends thin lines. When the whole frame moves together, shift it rigidly instead.
@@ -713,8 +746,12 @@ final class ExportJob: ObservableObject {
                 }
                 blurSeconds += Date().timeIntervalSince(blurStart)
             }
+            watch?.mark("frame \(n - n0 + 1): writer")
+            let waitStart = Date()
             while !input.isReadyForMoreMediaData {
                 try checkCancel()
+                if writer.status != .writing { throw writer.error ?? ExportError(message: "Writer stopped at frame \(n - n0 + 1)") }
+                if Date().timeIntervalSince(waitStart) > 30 { throw ExportError(message: "Writer stalled at frame \(n - n0 + 1), audio at \(audio?.nextTime ?? -1)s") }
                 audio?.pump(upTo: Double(n) / outFPS + 1)
                 Thread.sleep(forTimeInterval: 0.004)
             }
@@ -732,7 +769,9 @@ final class ExportJob: ObservableObject {
                 let blurText = opts.motionBlur ? " · \(blurAttempts)/\(blurNeeded) blurred" : ""
                 post(0.1 + 0.9 * frac, "Frame \(n - n0 + 1)/\(count) · \(synthDone)/\(synthTotal) synthesized\(blurText)\(etaText)\(note)\(rifeFailed ? " · RIFE failed, blending" : "")")
             }
+          }
         }
+        watch?.mark("finishing the file")
         input.markAsFinished()
         audio?.flush()
         let sem = DispatchSemaphore(value: 0)
@@ -751,6 +790,7 @@ final class ExportJob: ObservableObject {
         summaryText += " · timing \(tmIn)s → \(tmOut)s, speed \(tmLo)–\(tmHi)×" + (curveOn ? " (curve on)" : "")
         summaryText += opts.includeAudio ? (audio != nil ? " · audio on" : " · no audio track") : " · audio off"
         if rifeFailed { summaryText += " · AI failed: \(rifeError)" }
+        if synthDone > 0 { summaryText += String(format: " · %.2f s per synthesized frame, %@", synthSeconds / Double(synthDone), opts.useGPU && RIFEInterpolator.gpuAvailable() ? "GPU" : "CPU") }
         summaryText += note
         DispatchQueue.main.async { self.summary = summaryText }
         return outURL
