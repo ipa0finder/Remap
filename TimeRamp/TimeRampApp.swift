@@ -2,8 +2,8 @@ import SwiftUI
 
 @main
 struct TimeRampApp: App {
-    @StateObject private var curve = SpeedCurve()
-    @StateObject private var timeline = Timeline()
+    @ObservedObject private var curve = SpeedCurve.shared
+    @ObservedObject private var timeline = Timeline.shared
     @StateObject private var player = PlayerModel()
     var body: some Scene {
         WindowGroup {
