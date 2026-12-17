@@ -23,6 +23,11 @@
 #else
 #include <gpu.h>
 #endif
+#if __has_include(<ncnn/pipeline.h>)
+#include <ncnn/pipeline.h>
+#else
+#include <pipeline.h>
+#endif
 #endif
 
 static NSError *RIFEErr(NSString *msg) {
@@ -33,7 +38,55 @@ namespace {
 // rife.Warp: bilinear backward warp, border clamp. bottom0 = image/feature (c,h,w), bottom1 = flow (>=2 ch, same w,h).
 class RifeWarp : public ncnn::Layer {
 public:
-    RifeWarp() { one_blob_only = false; support_inplace = false; }
+    RifeWarp() {
+        one_blob_only = false; support_inplace = false;
+#if NCNN_VULKAN
+        support_vulkan = true;      // without this every warp is copied GPU -> CPU -> GPU
+#endif
+    }
+#if NCNN_VULKAN
+    ncnn::Pipeline* pipe = nullptr;
+    int create_pipeline(const ncnn::Option& opt) override {
+        if (!vkdev || !opt.use_vulkan_compute) return 0;
+        static const char src[] = R"(#version 450
+layout (local_size_x_id = 233, local_size_y_id = 234, local_size_z_id = 235) in;
+layout (binding = 0) readonly buffer I { float a[]; };
+layout (binding = 1) readonly buffer F { float f[]; };
+layout (binding = 2) writeonly buffer O { float o[]; };
+layout (push_constant) uniform P { int w; int h; int c; int istep; int fstep; int ostep; } p;
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y), q = int(gl_GlobalInvocationID.z);
+    if (x >= p.w || y >= p.h || q >= p.c) return;
+    int i = y * p.w + x;
+    float sx = clamp(float(x) + f[i], 0.0, float(p.w - 1));
+    float sy = clamp(float(y) + f[p.fstep + i], 0.0, float(p.h - 1));
+    int x0 = int(sx), y0 = int(sy), x1 = min(x0 + 1, p.w - 1), y1 = min(y0 + 1, p.h - 1);
+    int b = q * p.istep;
+    float top = mix(a[b + y0 * p.w + x0], a[b + y0 * p.w + x1], sx - float(x0));
+    float bot = mix(a[b + y1 * p.w + x0], a[b + y1 * p.w + x1], sx - float(x0));
+    o[q * p.ostep + i] = mix(top, bot, sy - float(y0));
+})";
+        std::vector<uint32_t> spirv;
+        if (ncnn::compile_spirv_module(src, opt, spirv) != 0) return -1;
+        pipe = new ncnn::Pipeline(vkdev);
+        pipe->set_optimal_local_size_xyz();
+        return pipe->create(spirv.data(), spirv.size() * 4, std::vector<ncnn::vk_specialization_type>());
+    }
+    int destroy_pipeline(const ncnn::Option&) override { delete pipe; pipe = nullptr; return 0; }
+    int forward(const std::vector<ncnn::VkMat>& bottoms, std::vector<ncnn::VkMat>& tops, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override {
+        const ncnn::VkMat& img = bottoms[0];
+        const ncnn::VkMat& flow = bottoms[1];
+        ncnn::VkMat& out = tops[0];
+        out.create(img.w, img.h, img.c, (size_t)4u, 1, opt.blob_vkallocator);
+        if (out.empty()) return -100;
+        std::vector<ncnn::VkMat> bindings = { img, flow, out };
+        std::vector<ncnn::vk_constant_type> k(6);
+        k[0].i = img.w; k[1].i = img.h; k[2].i = img.c;
+        k[3].i = (int)img.cstep; k[4].i = (int)flow.cstep; k[5].i = (int)out.cstep;
+        cmd.record_pipeline(pipe, bindings, k, out);
+        return 0;
+    }
+#endif
     int forward(const std::vector<ncnn::Mat>& bottoms, std::vector<ncnn::Mat>& tops, const ncnn::Option& opt) const override {
         const ncnn::Mat& img = bottoms[0];
         const ncnn::Mat& flow = bottoms[1];
@@ -258,7 +311,7 @@ NSString *LoadNet(ncnn::Net& net, NSString *root, NSString *marker, NSString *la
     if (useGPU && ncnn::get_gpu_count() > 0) {
         net.opt.use_vulkan_compute = true;
         net.set_vulkan_device(0);
-        net.opt.use_fp16_packed = true; net.opt.use_fp16_storage = true; net.opt.use_fp16_arithmetic = false;
+        net.opt.use_fp16_packed = false; net.opt.use_fp16_storage = false;   // the warp shader reads fp32 net.opt.use_fp16_arithmetic = false;
     }
 #endif
     NSString *p = nil, *b = nil, *detail = nil;
