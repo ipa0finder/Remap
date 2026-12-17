@@ -12,6 +12,9 @@ struct Keyframe: Identifiable, Equatable {
 }
 
 final class SpeedCurve: ObservableObject {
+    /// The one speed graph the whole app edits, previews and exports.
+    static let shared = SpeedCurve()
+
     @Published var keys: [Keyframe] = SpeedCurve.flat()
     static func flat() -> [Keyframe] { [Keyframe(t: 0, v: 0), Keyframe(t: 1, v: 0)] }
     func reset() { keys = Self.flat() }
