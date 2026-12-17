@@ -20,17 +20,15 @@ extension ExportOptions {
     }
 }
 
-/// Flowframes: AI frame interpolation / fps boost / uniform slow-mo. It ignores the project's speed edits on purpose: it renders the clip
-/// as is (optionally slowed by a flat factor) with its own timeline and curve, so its preview and export do not depend on the Twixtor page.
+/// Flowframes: AI frame interpolation / fps boost. It renders the project's edit (curve, speed graph, splits, freezes), like Twixtor.
+/// The slow-motion factor only stretches this export and never writes to the project's curve.
 struct FlowframesPage: View {
     @EnvironmentObject var player: PlayerModel
     @Environment(\.dismiss) private var dismiss
     @StateObject private var job = ExportJob()
-    @StateObject private var flatCurve = SpeedCurve()
-    @StateObject private var flatTimeline = Timeline()
+    @EnvironmentObject var curve: SpeedCurve
+    @EnvironmentObject var timeline: Timeline
     @State private var opts = ExportOptions.flowframes
-    @State private var slow = 1.0
-    @State private var center = 0.3
 
     var body: some View {
         ZStack {
@@ -43,6 +41,7 @@ struct FlowframesPage: View {
                             ExportRunView(job: job) { job.resultURL = nil }
                         } else {
                             previewSection
+                            timeMapReadout
                             rateSection
                             modelSection
                             cutSection
@@ -58,8 +57,7 @@ struct FlowframesPage: View {
         .foregroundColor(.white)
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
-        .onAppear { center = player.progress }
-        .onChange(of: slow) { v in setSlow(v) }
+        .onAppear { player.pause() }
     }
 
     private var topBar: some View {
@@ -75,7 +73,19 @@ struct FlowframesPage: View {
     }
 
     private var previewSection: some View {
-        LivePreviewView(url: player.url, curve: flatCurve, timeline: flatTimeline, options: opts, center: $center)
+        LivePreviewView(url: player.url, curve: curve, timeline: timeline, options: opts,
+                        center: Binding(get: { player.progress }, set: { player.seek($0) }))
+    }
+
+    @ViewBuilder private var timeMapReadout: some View {
+        if let t = player.timingSummary() {
+            let k = opts.speedScale
+            VStack(alignment: .leading, spacing: 3) {
+                Text(String(format: "Time map in use: %.1fs source → %.1fs output, speed %.2f–%.2f×", player.duration, t.out / k, t.lo * k, t.hi * k))
+                    .font(.system(size: 12, weight: .semibold)).foregroundColor(Theme.cyan)
+                Text(timeline.describe()).font(.system(size: 10, weight: .medium)).opacity(0.5)
+            }
+        }
     }
 
     private var rateSection: some View {
@@ -83,8 +93,8 @@ struct FlowframesPage: View {
             exportLabel("Interpolation factor / target fps")
             SegmentedChips(options: [("Source", 0.0), ("2×", -2.0), ("3×", -3.0), ("4×", -4.0), ("60", 60.0), ("120", 120.0)], selection: $opts.outputFPS)
             exportLabel("Uniform slow motion")
-            SegmentedChips(options: [("1×", 1.0), ("½×", 0.5), ("¼×", 0.25), ("⅛×", 0.125)], selection: $slow)
-            Text("2×, 3× and 4× multiply the source frame rate. A slow-mo factor stretches the clip evenly and synthesizes the frames in between.")
+            SegmentedChips(options: [("1×", 1.0), ("½×", 0.5), ("¼×", 0.25), ("⅛×", 0.125)], selection: $opts.speedScale)
+            Text("2×, 3× and 4× multiply the source frame rate. A slow-mo factor stretches your whole edit evenly (freezes too) without changing your curve or speed graph.")
                 .font(.system(size: 11)).opacity(0.5)
         }
     }
@@ -125,7 +135,7 @@ struct FlowframesPage: View {
     private var outputSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             exportLabel("Output")
-            ExportToggle(title: "Include audio", isOn: $opts.includeAudio, sub: "Follows the slow-mo factor.")
+            ExportToggle(title: "Include audio", isOn: $opts.includeAudio, sub: "Follows your project's edit and the slow-mo factor.")
         }
     }
 
@@ -133,7 +143,7 @@ struct FlowframesPage: View {
         Button {
             guard let url = player.url else { return }
             Haptic.thud()
-            job.start(url: url, curve: flatCurve, timeline: flatTimeline, options: opts)
+            job.start(url: url, curve: curve, timeline: timeline, options: opts)
         } label: {
             Text("Export with Flowframes").font(.system(size: 16, weight: .bold)).foregroundColor(.white)
                 .frame(maxWidth: .infinity).padding(.vertical, 13)
@@ -143,10 +153,5 @@ struct FlowframesPage: View {
         .buttonStyle(PressStyle())
         .disabled(!player.hasVideo)
         .padding(.top, 4)
-    }
-
-    private func setSlow(_ s: Double) {
-        let v = log10(s)                       // speed graph keys are log10(speed): 0.25x = -0.6
-        flatCurve.preset([(0, v), (1, v)])
     }
 }
