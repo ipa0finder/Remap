@@ -38,7 +38,11 @@ final class FrameAnalysis {
             let hd = Self.histDistance(hists[i - 1], Self.histogram(s))
             // A cut changes pixels AND the overall tone distribution. Fast motion and whip pans change pixels but keep the histogram.
             // A huge pixel change is a cut regardless (hard flash, inversion).
-            let cut = (d > cutThreshold && hd > histThreshold) || d > cutThreshold * 2.5
+            // Flash: average brightness jumps into or out of near-white / near-black. Hold it, never morph across it.
+            let m0 = sigs[i - 1].reduce(0) { $0 + Int($1) } / max(sigs[i - 1].count, 1)
+            let m1 = s.reduce(0) { $0 + Int($1) } / max(s.count, 1)
+            let flash = abs(m1 - m0) > 60 && (max(m0, m1) > 215 || min(m0, m1) < 25)
+            let cut = flash || (d > cutThreshold && hd > histThreshold) || d > cutThreshold * 2.5
             let dup = !cut && d < dupThreshold
             isCut.append(cut)
             runStart.append(dup ? runStart[i - 1] : i)
