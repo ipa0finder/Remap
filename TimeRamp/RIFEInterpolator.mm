@@ -36,6 +36,8 @@ static NSError *RIFEErr(NSString *msg) {
 
 namespace {
 // rife.Warp: bilinear backward warp, border clamp. bottom0 = image/feature (c,h,w), bottom1 = flow (>=2 ch, same w,h).
+#include <sys/sysctl.h>
+
 class RifeWarp : public ncnn::Layer {
 public:
     RifeWarp() {
@@ -307,11 +309,14 @@ BOOL FindModel(NSString *root, NSString *marker, NSString **paramOut, NSString *
 // Returns nil on success, otherwise an error message.
 NSString *LoadNet(ncnn::Net& net, NSString *root, NSString *marker, NSString *label, BOOL useGPU) {
     (void)useGPU;
+    int cores = 0; size_t coresSize = sizeof(cores);     // performance cores only: efficiency cores make every layer wait
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &cores, &coresSize, NULL, 0) == 0 && cores > 0) net.opt.num_threads = cores;
 #if NCNN_VULKAN
     if (useGPU && ncnn::get_gpu_count() > 0) {
         net.opt.use_vulkan_compute = true;
         net.set_vulkan_device(0);
-        net.opt.use_fp16_packed = false; net.opt.use_fp16_storage = false;   // the warp shader reads fp32 net.opt.use_fp16_arithmetic = false;
+        net.opt.use_fp16_packed = false; net.opt.use_fp16_storage = false;   // the warp shader reads fp32
+        net.opt.use_fp16_arithmetic = false;
     }
 #endif
     NSString *p = nil, *b = nil, *detail = nil;
@@ -402,7 +407,6 @@ bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, fl
     ncnn::Mat flow, mask;
     {
         ncnn::Extractor ex = net.create_extractor();
-        ex.set_light_mode(false);
         ex.input("in0", p0);
         ex.input("in1", p1);
         ex.input("in2", ts);
@@ -413,6 +417,8 @@ bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, fl
     const float sx = (float)w / (float)wl, sy = (float)h / (float)hl;
     ncnn::Mat fl(w, h, 4), mk(w, h, 1);
     for (int q = 0; q < 4; q++) UpBilinearPlane(flow.channel(q), wp, wl, hl, fl.channel(q), w, h, (q % 2 == 0) ? sx : sy);
+    const float lim = 0.25f * (float)std::max(w, h);   // flash frames can produce runaway vectors (stretched lines)
+    for (int q = 0; q < 4; q++) { float* v = fl.channel(q); for (int k = 0; k < w * h; k++) v[k] = std::min(std::max(v[k], -lim), lim); }
     UpBilinearPlane(mask.channel(0), wp, wl, hl, mk.channel(0), w, h, 1.f);
     out.create(w, h, 3, (size_t)4u);
     for (int q = 0; q < 3; q++)
@@ -510,11 +516,21 @@ bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, fl
         // those two neighbours (1/K apart), so there is no visible double image and the time still moves smoothly.
         const int depth = (int)std::min<NSInteger>(std::max<NSInteger>(_animeDepth, 1), 3);
         const int K = 1 << depth;
+        // Balanced / Fast: run the anime nets on a smaller copy, then scale the result up.
+        const int f = (int)std::max<NSInteger>(_flowDivisor, 1);
+        const int wl = w / f, hl = h / f, wa = (wl + 63) / 64 * 64, ha = (hl + 63) / 64 * 64;
+        auto prep = [&](CVPixelBufferRef pb) -> ncnn::Mat {
+            if (f == 1) return PrepareInput(pb, wp, hp);
+            ncnn::Mat full = PrepareFull(pb), lo(wl, hl, 3, (size_t)4u), pad;
+            for (int q = 0; q < 3; q++) BoxDownPlane(full.channel(q), w, h, f, lo.channel(q), wl, hl);
+            ncnn::copy_make_border(lo, pad, 0, ha - hl, 0, wa - wl, ncnn::BORDER_REPLICATE, 0.f);
+            return pad;
+        };
         const bool fresh = (_pairKey < 0) || (_pairKey != _cacheKey);
         if (fresh) {
             _cacheKey = _pairKey;
-            _inA = PrepareInput(a, wp, hp);
-            _inB = PrepareInput(b, wp, hp);
+            _inA = prep(a);
+            _inB = prep(b);
             _mids.assign(K + 1, ncnn::Mat());
             _have.assign(K + 1, 0);
         } else if ((int)_mids.size() != K + 1) {
@@ -542,6 +558,11 @@ bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, fl
         if (!ok) {
             if (error) *error = RIFEErr(@"RIFE anime inference failed");
             return NO;
+        }
+        if (f > 1) {
+            ncnn::Mat up(w, h, 3, (size_t)4u);
+            for (int q = 0; q < 3; q++) UpBilinearPlane(res.channel(q), wa, wl, hl, up.channel(q), w, h, 1.f);
+            res = up; paddedResult = false;
         }
     }
     return paddedResult ? WriteOutput(res, w, h, wp, hp, output) : WriteOutput(res, w, h, w, h, output);
