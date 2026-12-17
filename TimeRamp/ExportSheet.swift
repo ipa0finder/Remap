@@ -110,6 +110,13 @@ struct ExportRunView: View {
                     Text("Change settings").font(.system(size: 14, weight: .semibold)).frame(maxWidth: .infinity).padding(.vertical, 10)
                         .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }.buttonStyle(PressStyle())
+            } else if let message = job.errorText {
+                Text("Export failed").font(.system(size: 18, weight: .bold))
+                Text(message).font(.footnote).textSelection(.enabled)
+                Button { job.errorText = nil; onAgain() } label: {
+                    Text("Change settings").font(.system(size: 14, weight: .semibold)).frame(maxWidth: .infinity).padding(.vertical, 10)
+                        .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }.buttonStyle(PressStyle())
             }
         }
         .foregroundColor(.white)
