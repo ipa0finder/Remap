@@ -34,7 +34,7 @@ struct TwixtorPage: View {
                 topBar
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 10) {
-                        if job.running || job.resultURL != nil {
+                        if job.running || job.resultURL != nil || job.errorText != nil {
                             ExportRunView(job: job) { job.resultURL = nil }
                         } else {
                             LivePreviewView(url: player.url, curve: curve, timeline: timeline, options: opts, center: centerBinding)
