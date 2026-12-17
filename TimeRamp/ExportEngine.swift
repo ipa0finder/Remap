@@ -37,6 +37,7 @@ struct ExportOptions: Equatable {
 /// Remembers what the export is doing: shows it on screen when nothing moves, and keeps it if iOS kills the app.
 private final class ExportWatch {
     static let key = "lastExportStage"
+    static var last = ""
     private let lock = NSLock()
     private var stage = "start"
     private var since = Date()
@@ -52,7 +53,7 @@ private final class ExportWatch {
         t.resume(); timer = t
     }
     func mark(_ s: String) {
-        lock.lock(); stage = s; since = Date(); lock.unlock()
+        lock.lock(); stage = s; since = Date(); Self.last = s; lock.unlock()
         UserDefaults.standard.set("\(s), \(os_proc_available_memory() / 1_048_576) MB free", forKey: Self.key)
     }
     func finish() { timer?.cancel(); UserDefaults.standard.removeObject(forKey: Self.key) }
@@ -166,7 +167,7 @@ private final class RandomAccessFrames: FrameSource {
         self.asset = asset; self.track = track; self.fps = fps; self.total = total
         t0 = track.timeRange.start.seconds
         pool = makePool(width, height)
-        chunk = min(16, max(3, Int(200_000_000 / (3 * max(width * height * 4, 1)))))
+        chunk = min(16, max(3, Int(120_000_000 / (3 * max(width * height * 4, 1)))))
     }
 
     func frames(_ wanted: [Int]) -> [Int: CVPixelBuffer] {
@@ -348,9 +349,9 @@ private final class AudioFeeder {
         while !finished && input.isReadyForMoreMediaData && nextTime <= limit { appendBlock() }
     }
 
-    func flush() {
+    func flush(_ check: () throws -> Void) rethrows {
         while !finished {
-            while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.004) }
+            while !input.isReadyForMoreMediaData { try check(); Thread.sleep(forTimeInterval: 0.004) }
             appendBlock()
         }
         input.markAsFinished()
@@ -433,7 +434,7 @@ final class ExportJob: ObservableObject {
                 let out = try self.run(url: url, curve: snap, timeline: tl, opts: options)
                 DispatchQueue.main.async { self.resultURL = out; self.running = false; self.status = "Done" }
             } catch {
-                DispatchQueue.main.async { self.errorText = error.localizedDescription; self.running = false }
+                DispatchQueue.main.async { self.errorText = "\(error.localizedDescription)\nLast step: \(ExportWatch.last)\n\(error)"; self.running = false }
             }
         }
     }
@@ -621,14 +622,16 @@ final class ExportJob: ObservableObject {
         }
 
         // Flow A->B and B->A for one source pair, computed once on small copies and reused for every output frame in the pair.
+        var flowSeconds = 0.0
+        func timed<T>(_ work: () -> T) -> T { let t0 = Date(); defer { flowSeconds += Date().timeIntervalSince(t0) }; return work() }
         func loadPairFlows(_ ia: Int, _ fa: CVPixelBuffer, _ ib: Int, _ fb: CVPixelBuffer) {
             let key = (Int64(ia) << 32) | Int64(ib)
             if key == ipKey { return }
             ipKey = key
             let sa = scaledFrame(ia, fa)
             let sb = scaledFrame(ib, fb)
-            ipAB = VisionFlow.flow(from: sa, to: sb, high: flowHigh)
-            ipBA = VisionFlow.flow(from: sb, to: sa, high: flowHigh)
+            ipAB = timed { VisionFlow.flow(from: sa, to: sb, high: flowHigh) }
+            ipBA = timed { VisionFlow.flow(from: sb, to: sa, high: flowHigh) }
             ipPan = false
             if let f = ipAB {
                 ipSign = MotionBlurKit.flowSign(fromA: sa, b: sb, flow: f)
@@ -645,6 +648,8 @@ final class ExportJob: ObservableObject {
             try checkCancel()
             watch?.mark("frame \(n - n0 + 1): decode")
             let s = mapper.sample(n)
+            var decodeSeconds = 0.0, aiSeconds = 0.0
+            flowSeconds = 0
             var plan = analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts)
             // Source frames advanced per output frame (absolute: reverse counts too). About 1 or more means every output frame lands on a new source frame.
             let signedStep = mapper.sample(n + 1).sourcePos - s.sourcePos
@@ -662,7 +667,9 @@ final class ExportJob: ObservableObject {
             let nb = min(max(c + dir, 0), analysis.frameCount - 1)
             var need: [Int] = [plan.a, plan.b]
             if wantBlur && c != nb { need.append(c); need.append(nb) }
+            let decodeStart = Date()
             let bufs = frames.frames(Array(Set(need)).sorted())
+            decodeSeconds = Date().timeIntervalSince(decodeStart)
 
             guard let fa = bufs[plan.a] else { throw ExportError(message: "Decode failed at frame \(plan.a)") }
             var outBuf: CVPixelBuffer = fa
@@ -682,7 +689,7 @@ final class ExportJob: ObservableObject {
                     if pkey != panKey {
                         panKey = pkey
                         panHit = false
-                        if let sa = panScaler.scaled(fa), let sb = panScaler.scaled(fb), let f = VisionFlow.flow(from: sa, to: sb, high: false) {
+                        if let sa = panScaler.scaled(fa), let sb = panScaler.scaled(fb), let f = timed({ VisionFlow.flow(from: sa, to: sb, high: false) }) {
                             var gx: Float = 0, gy: Float = 0, cov: Float = 0
                             if MotionBlurKit.globalMotion(f, x: &gx, y: &gy, coverage: &cov) {
                                 panHit = cov >= 0.8 && (gx * gx + gy * gy).squareRoot() >= 0.004 * Float(CVPixelBufferGetWidth(f))
@@ -713,6 +720,7 @@ final class ExportJob: ObservableObject {
                 if !done { Blender.blend(fa, fb, t: plan.t, into: dstBuf); blendFrames += 1 }
                 outBuf = dstBuf
                 synthDone += 1
+                aiSeconds = max(Date().timeIntervalSince(synthStart) - flowSeconds, 0)
                 synthSeconds += Date().timeIntervalSince(synthStart)
                 lastPlan = plan
                 lastBuf = dstBuf
@@ -733,7 +741,7 @@ final class ExportJob: ObservableObject {
                         flowKey = key
                         let sa = scaledFrame(c, fc)
                         let sb = scaledFrame(nb, fn)
-                        flowBuf = VisionFlow.flow(from: sa, to: sb, high: flowHigh)
+                        flowBuf = timed { VisionFlow.flow(from: sa, to: sb, high: flowHigh) }
                         if blurSign == nil, let fl = flowBuf { blurSign = MotionBlurKit.flowSign(fromA: sa, b: sb, flow: fl) }
                     }
                     if let fl = flowBuf, let blurred = newOutBuffer() {
@@ -767,13 +775,16 @@ final class ExportJob: ObservableObject {
                 let haveRate = synthDone > 0 || blurAttempts > 0
                 let etaText = haveRate ? (eta >= 90 ? " · ~\(eta / 60) min left" : " · ~\(eta)s left") : ""
                 let blurText = opts.motionBlur ? " · \(blurAttempts)/\(blurNeeded) blurred" : ""
-                post(0.1 + 0.9 * frac, "Frame \(n - n0 + 1)/\(count) · \(synthDone)/\(synthTotal) synthesized\(blurText)\(etaText)\(note)\(rifeFailed ? " · RIFE failed, blending" : "")")
+                post(0.1 + 0.9 * frac, "Frame \(n - n0 + 1)/\(count) · \(synthDone)/\(synthTotal) synthesized\(blurText)\(etaText)\(note)\(rifeFailed ? " · RIFE failed, blending" : "")\n" + String(format: "decode %.2fs · flow %.2fs · AI %.2fs · write %.2fs", decodeSeconds, flowSeconds, aiSeconds, Date().timeIntervalSince(waitStart)))
             }
           }
         }
         watch?.mark("finishing the file")
         input.markAsFinished()
-        audio?.flush()
+        try audio?.flush {
+            try checkCancel()
+            if writer.status != .writing { throw writer.error ?? ExportError(message: "Writer stopped while writing audio") }
+        }
         let sem = DispatchSemaphore(value: 0)
         writer.finishWriting { sem.signal() }
         sem.wait()
