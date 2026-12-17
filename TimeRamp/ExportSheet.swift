@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Export hub. Flowframes and Twixtor are two separate tools: each opens its own page with its own settings, its own live preview and
-/// its own Export button. Nothing is shared between them except the clip.
+/// its own Export button. Both render the project's edit.
 struct ExportSheet: View {
     @Environment(\.dismiss) private var dismiss
 
@@ -18,14 +18,14 @@ struct ExportSheet: View {
                     NavigationLink {
                         FlowframesPage()
                     } label: {
-                        hubCard("Flowframes", "AI frame interpolation. Boost 24 fps to 60 or 120, smooth uniform slow-mo, clean line art.", "sparkles")
+                        hubCard("Flowframes", "AI frame interpolation. Boost 24 fps to 60 or 120, smooth slow-mo on top of your edit, clean line art.", "sparkles")
                     }.buttonStyle(PressStyle())
                     NavigationLink {
                         TwixtorPage()
                     } label: {
                         hubCard("Twixtor", "Speed ramps from your speed graph or Bezier curve, optical-flow synthesis, motion blur.", "speedometer")
                     }.buttonStyle(PressStyle())
-                    Text("Each tool keeps its own settings and shows its own live preview before you export.")
+                    Text("Both follow your project's edit. Each keeps its own settings and live preview.")
                         .font(.footnote).foregroundColor(.white.opacity(0.5))
                     Spacer()
                 }
