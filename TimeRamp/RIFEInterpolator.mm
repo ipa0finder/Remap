@@ -371,15 +371,20 @@ BOOL WriteOutput(const ncnn::Mat& res, int w, int h, int wp, int hp, CVPixelBuff
 
 // Anime model (flownet + contextnet + fusionnet): synthesizes the exact midpoint between a and b.
 // Flow is 2-channel, symmetric: img0 is warped by +flow, img1 by -flow (as in the fusionnet graph).
+static double gStage[3];   // seconds spent in flownet / contextnet / fusionnet since the last reset (profiling)
+static inline double Now() { return CFAbsoluteTimeGetCurrent(); }
+
 bool AnimeMid(ncnn::Net& flowNet, ncnn::Net& ctxNet, ncnn::Net& fusionNet,
               const ncnn::Mat& a, const ncnn::Mat& b, ncnn::Mat& out) {
     ncnn::Mat flow;
+    double t0 = Now();
     {
         ncnn::Extractor ex = flowNet.create_extractor();
         ex.input("input0", a);
         ex.input("input1", b);
         if (ex.extract("flow", flow) != 0) return false;
     }
+    gStage[0] += Now() - t0; t0 = Now();
     ncnn::Mat nflow;
     NegMat(flow, nflow);
     const char *names[4] = {"f1", "f2", "f3", "f4"};
@@ -396,13 +401,16 @@ bool AnimeMid(ncnn::Net& flowNet, ncnn::Net& ctxNet, ncnn::Net& fusionNet,
         ex.input("flow.1", flow);
         for (int i = 0; i < 4; i++) if (ex.extract(names[i], c1[i]) != 0) return false;
     }
+    gStage[1] += Now() - t0; t0 = Now();
     ncnn::Extractor ex = fusionNet.create_extractor();
     ex.input("img0", a);
     ex.input("img1", b);
     ex.input("flow", flow);
     ex.input("3", c0[0]); ex.input("4", c0[1]); ex.input("5", c0[2]); ex.input("6", c0[3]);
     ex.input("7", c1[0]); ex.input("8", c1[1]); ex.input("9", c1[2]); ex.input("10", c1[3]);
-    return ex.extract("output", out) == 0;
+    const bool fused = ex.extract("output", out) == 0;
+    gStage[2] += Now() - t0;
+    return fused;
 }
 
 // Grid frame k of K between A and B (k = 1...K-1): the midpoint of its two parents k -/+ lowbit(k), built recursively and cached.
@@ -547,6 +555,7 @@ bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, fl
         // those two neighbours (1/K apart), so there is no visible double image and the time still moves smoothly.
         const int depth = (int)std::min<NSInteger>(std::max<NSInteger>(_animeDepth, 1), 3);
         const int K = 1 << depth;
+        const double tStart = Now(); gStage[0] = gStage[1] = gStage[2] = 0;
         // Balanced / Fast: run the anime nets on a smaller copy, then scale the result up.
         const int f = (int)std::max<NSInteger>(_flowDivisor, 1);
         const int wl = w / f, hl = h / f, wa = (wl + 63) / 64 * 64, ha = (hl + 63) / 64 * 64;
@@ -590,6 +599,8 @@ bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, fl
             if (error) *error = RIFEErr(@"RIFE anime inference failed");
             return NO;
         }
+        self.lastTiming = [NSString stringWithFormat:@"anime nets: flow %.2fs · context %.2fs · fusion %.2fs · other %.2fs",
+                           gStage[0], gStage[1], gStage[2], std::max(Now() - tStart - gStage[0] - gStage[1] - gStage[2], 0.0)];
         if (f > 1) {
             ncnn::Mat up(w, h, 3, (size_t)4u);
             for (int q = 0; q < 3; q++) UpBilinearPlane(res.channel(q), wa, wl, hl, up.channel(q), w, h, 1.f);
