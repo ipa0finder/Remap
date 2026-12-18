@@ -15,6 +15,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) NSInteger flowDivisor;
 /// anime: midpoint subdivision depth, 1 (faster) or 2 (more accurate).
 @property (nonatomic) NSInteger animeDepth;
+@property (nonatomic, copy) NSString *lastTiming;   // per-stage seconds of the last anime run (profiling)
 /// YES only in a build linked against the Vulkan (GPU) version of ncnn and a usable GPU is present.
 + (BOOL)gpuAvailable;
 /// directory must contain flownet.param + flownet.bin (v4).
