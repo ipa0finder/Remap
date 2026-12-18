@@ -196,6 +196,7 @@ struct CurveEditorView: View {
         VStack(spacing: 0) {
             titleBar
             remapRow
+            frameRow
             keyframeRow
             graphArea
             durationRow
@@ -272,6 +273,35 @@ struct CurveEditorView: View {
         }
     }
 
+    private func stepButton(_ title: String, _ delta: Int) -> some View {
+        Button { Haptic.tap(); player.stepFrame(delta) } label: {
+            Text(title).font(.system(size: 12, weight: .bold)).foregroundColor(.white)
+                .frame(width: 46, height: 28)
+                .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+        }.buttonStyle(PressStyle())
+    }
+
+    /// Out timecode, source frame and live speed together, with exact frame stepping.
+    private var frameRow: some View {
+        HStack(spacing: 8) {
+            stepButton("−1f", -1)
+            Spacer(minLength: 0)
+            Text("Out \(timecode(player.outputTimeNow))")
+            Text("Src F\(player.sourceFrame)")
+            Text(String(format: "%.2f×", player.speedNow)).foregroundColor(NV.orange)
+            Spacer(minLength: 0)
+            stepButton("+1f", 1)
+        }
+        .font(.system(size: 11, weight: .semibold)).monospacedDigit().foregroundColor(Color.white.opacity(0.8))
+        .padding(.horizontal, 8).frame(height: cell).background(NV.track)
+    }
+
+    // One horizontal plot rect for the graph box, the keyframe row and the ruler: left inset = rail + 40, right inset = 24.
+    private var plotLeft: CGFloat { railW + 40 }
+    private let plotRight: CGFloat = 24
+    private func plotX(_ u: Double, _ totalWidth: CGFloat) -> CGFloat { plotLeft + CGFloat(u) * (totalWidth - plotLeft - plotRight) }
+    private func plotU(_ x: CGFloat, _ totalWidth: CGFloat) -> Double { Double((x - plotLeft) / max(totalWidth - plotLeft - plotRight, 1)) }
+
     private var keyPositions: [Double] {
         var xs: [Double] = []
         for p in timeline.pieces { xs.append(p.from); xs.append(p.kind == .play ? p.to : p.from) }
@@ -292,18 +322,24 @@ struct CurveEditorView: View {
             squareButton("plus") { Haptic.tap(); timeline.splitAction(at: player.progress) }
             GeometryReader { geo in
                 let w = geo.size.width
+                let W = w + cell                       // full editor width; this row starts after the square button
                 ZStack(alignment: .topLeading) {
                     NV.track
                     Path { p in
-                        p.move(to: CGPoint(x: 8, y: 17))
-                        p.addLine(to: CGPoint(x: w - 8, y: 17))
+                        p.move(to: CGPoint(x: plotX(0, W) - cell, y: 17))
+                        p.addLine(to: CGPoint(x: plotX(1, W) - cell, y: 17))
                     }.stroke(Color.white.opacity(0.5), style: StrokeStyle(lineWidth: 1, dash: [7, 6]))
                     Text("KeyFrames").font(.system(size: 11, weight: .semibold)).foregroundColor(Color.white.opacity(0.8))
                         .padding(.horizontal, 5).background(NV.track).position(x: w / 2, y: 17)
                     ForEach(keyPositions.indices, id: \.self) { k in
                         let kp = keyPositions[k]
                         let act = piece.map { abs($0.from - kp) < 0.004 || abs($0.to - kp) < 0.004 } ?? false
-                        diamond(active: act).position(x: 12 + CGFloat(kp) * (w - 24), y: 17)
+                        let cx = plotX(kp, W) - cell
+                        diamond(active: act).frame(width: 30, height: cell).contentShape(Rectangle())
+                            .position(x: cx, y: 17).onTapGesture { Haptic.tap(); player.seek(kp) }
+                        if abs(player.progress - kp) < 0.004 {
+                            Circle().stroke(Theme.cyan, lineWidth: 1.5).frame(width: 22, height: 22).position(x: cx, y: 17)
+                        }
                     }
                 }
             }.frame(height: cell)
@@ -421,6 +457,13 @@ struct CurveEditorView: View {
             menuButton.position(x: 20, y: g.Y(1) - 4)
             premadeButton.position(x: size.width - 76, y: size.height - 18)
 
+            // Axis semantics: the cyan line is POSITION in the source; slope = speed (orange badge).
+            Text("SOURCE 0–100%").font(.system(size: 8, weight: .bold)).foregroundColor(Theme.cyan.opacity(0.7))
+                .fixedSize().rotationEffect(.degrees(-90)).position(x: 30, y: size.height / 2)
+            Text(String(format: "Speed %.2f×", player.speedNow)).font(.system(size: 10, weight: .bold)).monospacedDigit()
+                .foregroundColor(.black).padding(.horizontal, 7).padding(.vertical, 2)
+                .background(NV.orange, in: Capsule()).position(x: g.X(1) - 44, y: g.Y(1) + 14)
+
             if e.wave == 0 {
                 handle(1, g, e)
                 handle(2, g, e)
@@ -535,21 +578,21 @@ struct CurveEditorView: View {
     private var timelineStrip: some View {
         GeometryReader { geo in
             let w = geo.size.width
-            let x = w * CGFloat(player.progress)
+            let x = plotX(player.progress, w)
             ZStack(alignment: .topLeading) {
                 NV.well
-                Rectangle().fill(Theme.grad).opacity(0.25).frame(width: x)
+                Rectangle().fill(Theme.grad).opacity(0.25).frame(width: max(x - plotLeft, 0)).offset(x: plotLeft)
                 ForEach(0..<9, id: \.self) { k in
                     Rectangle().fill(Theme.cyan.opacity(0.75))
                         .frame(width: 1.5, height: k == 4 ? 12 : 7)
-                        .position(x: w * CGFloat(k + 1) / 10, y: 36 - (k == 4 ? 6 : 3.5))
+                        .position(x: plotX(Double(k + 1) / 10, w), y: 36 - (k == 4 ? 6 : 3.5))
                 }
                 Text(timecode(0)).font(.system(size: 11, weight: .medium)).monospacedDigit()
-                    .foregroundColor(Color.white.opacity(0.75)).position(x: 36, y: 12)
+                    .foregroundColor(Color.white.opacity(0.75)).position(x: plotX(0, w) + 29, y: 12)
                 Text(timecode(player.duration / 2)).font(.system(size: 11, weight: .medium)).monospacedDigit()
-                    .foregroundColor(Color.white.opacity(0.75)).position(x: w / 2, y: 12)
+                    .foregroundColor(Color.white.opacity(0.75)).position(x: plotX(0.5, w), y: 12)
                 Text(timecode(player.duration)).font(.system(size: 11, weight: .medium)).monospacedDigit()
-                    .foregroundColor(Color.white.opacity(0.75)).position(x: w - 38, y: 12)
+                    .foregroundColor(Color.white.opacity(0.75)).position(x: plotX(1, w) - 29, y: 12)
                 Rectangle().fill(NV.orange).frame(width: 1.5, height: 36).position(x: x, y: 18)
                 Circle().fill(NV.orange).frame(width: 7, height: 7).position(x: x, y: 3.5)
             }
@@ -557,7 +600,11 @@ struct CurveEditorView: View {
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { v in
                     onInteract(true)
-                    player.seek(min(max(Double(v.location.x / max(w, 1)), 0), 1))
+                    var q = min(max(plotU(v.location.x, w), 0), 1)
+                    // magnetic: snap to a keyframe within 8 pt
+                    if let k = keyPositions.min(by: { abs(plotX($0, w) - v.location.x) < abs(plotX($1, w) - v.location.x) }),
+                       abs(plotX(k, w) - v.location.x) < 8 { q = k }
+                    player.seek(q)
                 }
                 .onEnded { _ in onInteract(false) })
         }
