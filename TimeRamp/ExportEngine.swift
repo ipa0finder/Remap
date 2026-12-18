@@ -313,6 +313,7 @@ private final class AudioFeeder {
     private let totalFrames: Int
     private let blockFrames = 4800
     private var written = 0
+    private var closed = false
 
     var finished: Bool { written >= totalFrames }
     var nextTime: Double { Double(written) / sr }
@@ -347,6 +348,12 @@ private final class AudioFeeder {
 
     func pump(upTo limit: Double) {
         while !finished && input.isReadyForMoreMediaData && nextTime <= limit { appendBlock() }
+        closeIfDone()
+    }
+
+    /// Once every audio block is written the input must be finished, otherwise the writer keeps holding video back waiting for more audio.
+    private func closeIfDone() {
+        if finished && !closed { closed = true; input.markAsFinished() }
     }
 
     func flush(_ check: () throws -> Void) rethrows {
@@ -354,7 +361,7 @@ private final class AudioFeeder {
             while !input.isReadyForMoreMediaData { try check(); Thread.sleep(forTimeInterval: 0.004) }
             appendBlock()
         }
-        input.markAsFinished()
+        closeIfDone()
     }
 
     private func appendBlock() {
@@ -762,7 +769,7 @@ final class ExportJob: ObservableObject {
                 try checkCancel()
                 if writer.status != .writing { throw writer.error ?? ExportError(message: "Writer stopped at frame \(n - n0 + 1)") }
                 if Date().timeIntervalSince(waitStart) > 30 { throw ExportError(message: "Writer stalled at frame \(n - n0 + 1), audio at \(audio?.nextTime ?? -1)s") }
-                audio?.pump(upTo: Double(n) / outFPS + 1)
+                audio?.pump(upTo: Double(n) / outFPS + 1 + min(Date().timeIntervalSince(waitStart) * 2, 30))
                 Thread.sleep(forTimeInterval: 0.004)
             }
             let pts = CMTime(seconds: Double(n - n0) / outFPS, preferredTimescale: 60000)
