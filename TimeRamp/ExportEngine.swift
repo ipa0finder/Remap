@@ -623,6 +623,7 @@ final class ExportJob: ObservableObject {
 
         // Flow A->B and B->A for one source pair, computed once on small copies and reused for every output frame in the pair.
         var flowSeconds = 0.0
+        var guardFrames = 0
         func timed<T>(_ work: () -> T) -> T { let t0 = Date(); defer { flowSeconds += Date().timeIntervalSince(t0) }; return work() }
         func loadPairFlows(_ ia: Int, _ fa: CVPixelBuffer, _ ib: Int, _ fb: CVPixelBuffer) {
             let key = (Int64(ia) << 32) | Int64(ib)
@@ -651,6 +652,7 @@ final class ExportJob: ObservableObject {
             var decodeSeconds = 0.0, aiSeconds = 0.0
             flowSeconds = 0
             var plan = analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts)
+            if plan.held { guardFrames += 1 }
             // Source frames advanced per output frame (absolute: reverse counts too). About 1 or more means every output frame lands on a new source frame.
             let signedStep = mapper.sample(n + 1).sourcePos - s.sourcePos
             let step = abs(signedStep)
@@ -775,7 +777,7 @@ final class ExportJob: ObservableObject {
                 let haveRate = synthDone > 0 || blurAttempts > 0
                 let etaText = haveRate ? (eta >= 90 ? " · ~\(eta / 60) min left" : " · ~\(eta)s left") : ""
                 let blurText = opts.motionBlur ? " · \(blurAttempts)/\(blurNeeded) blurred" : ""
-                post(0.1 + 0.9 * frac, "Frame \(n - n0 + 1)/\(count) · \(synthDone)/\(synthTotal) synthesized\(blurText)\(etaText)\(note)\(rifeFailed ? " · RIFE failed, blending" : "")\n" + String(format: "decode %.2fs · flow %.2fs · AI %.2fs · write %.2fs", decodeSeconds, flowSeconds, aiSeconds, Date().timeIntervalSince(waitStart)))
+                post(0.1 + 0.9 * frac, "Frame \(n - n0 + 1)/\(count) · \(synthDone)/\(synthTotal) synthesized\(blurText)\(etaText)\(note)\(rifeFailed ? " · RIFE failed, blending" : "")\n" + String(format: "decode %.2fs · flow %.2fs · AI %.2fs · write %.2fs", decodeSeconds, flowSeconds, aiSeconds, Date().timeIntervalSince(waitStart)) + ((rife?.lastTiming ?? "").isEmpty ? "" : "\n" + (rife?.lastTiming ?? "")))
             }
           }
         }
@@ -789,7 +791,7 @@ final class ExportJob: ObservableObject {
         writer.finishWriting { sem.signal() }
         sem.wait()
         guard writer.status == .completed else { throw writer.error ?? ExportError(message: "Export failed") }
-        var summaryText = "\(aiFrames) AI frames, \(panFrames) pan-locked frames, \(flowFrames) optical-flow frames, \(blendFrames) blended, \(heldFrames) original"
+        var summaryText = "\(aiFrames) AI frames, \(panFrames) pan-locked frames, \(flowFrames) optical-flow frames, \(blendFrames) blended, \(heldFrames) original (\(guardFrames) held at flashes / fast swaps)"
         if opts.motionBlur { summaryText += " · motion blur on \(blurFrames) frames (applied on top)" }
         if opts.motionBlur && blurFrames == 0 { summaryText += " · blur did not run: no motion found or optical flow failed" }
         if aiFrames + panFrames + flowFrames + blendFrames + blurFrames == 0 {
