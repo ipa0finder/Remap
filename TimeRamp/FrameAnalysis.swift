@@ -6,6 +6,7 @@ struct FramePlan: Equatable {
     let a: Int
     let b: Int
     let t: Float
+    var held = false          // true when a flash / cut / fast-swap guard forced this hold
     var needsInterpolation: Bool { a != b && t > 0 }
 }
 
@@ -17,6 +18,8 @@ final class FrameAnalysis {
     var dupThreshold: Double   // mean luma delta below which a frame counts as a held duplicate
     var histThreshold = 0.25   // luma histogram distance a real cut must also exceed (fast motion changes pixels, not the histogram)
     private(set) var isCut: [Bool] = []
+    private(set) var isSwap: [Bool] = []   // drawing swap too fast to interpolate: hold instead of morphing (doubled arms, smeared claws)
+    var swapFactor = 1.3                    // x the cut threshold
     private(set) var runStart: [Int] = []
     private(set) var nextRun: [Int] = []
     private var sigs: [[UInt8]] = []
@@ -32,7 +35,7 @@ final class FrameAnalysis {
     func append(signature s: [UInt8]) {
         let i = sigs.count
         if i == 0 {
-            isCut.append(false); runStart.append(0)
+            isCut.append(false); isSwap.append(false); runStart.append(0)
         } else {
             let d = Self.meanAbsDiff(sigs[i - 1], s)
             let hd = Self.histDistance(hists[i - 1], Self.histogram(s))
@@ -41,10 +44,11 @@ final class FrameAnalysis {
             // Flash: average brightness jumps into or out of near-white / near-black. Hold it, never morph across it.
             let m0 = sigs[i - 1].reduce(0) { $0 + Int($1) } / max(sigs[i - 1].count, 1)
             let m1 = s.reduce(0) { $0 + Int($1) } / max(s.count, 1)
-            let flash = abs(m1 - m0) > 60 && (max(m0, m1) > 215 || min(m0, m1) < 25)
+            let flash = (abs(m1 - m0) > 45 && d > cutThreshold * 1.6) || (abs(m1 - m0) > 60 && (max(m0, m1) > 215 || min(m0, m1) < 25))
             let cut = flash || (d > cutThreshold && hd > histThreshold) || d > cutThreshold * 2.5
             let dup = !cut && d < dupThreshold
             isCut.append(cut)
+            isSwap.append(!cut && d > cutThreshold * swapFactor)
             runStart.append(dup ? runStart[i - 1] : i)
         }
         sigs.append(s)
@@ -82,7 +86,7 @@ final class FrameAnalysis {
             if b >= frameCount { return FramePlan(a: a, b: a, t: 0) }
             t = (p - Double(a)) / Double(b - a)
         }
-        if sceneCuts && isCut[b] { return FramePlan(a: a, b: a, t: 0) }
+        if sceneCuts && (isCut[b] || isSwap[b]) { return FramePlan(a: a, b: a, t: 0, held: true) }
         if t < snap { return FramePlan(a: a, b: a, t: 0) }
         if t > 1 - snap { return FramePlan(a: b, b: b, t: 0) }
         return FramePlan(a: a, b: b, t: Float(t))
