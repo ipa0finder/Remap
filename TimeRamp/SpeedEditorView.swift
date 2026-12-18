@@ -65,14 +65,14 @@ struct SpeedEditorView: View {
             if player.hasVideo {
                 // Playback is a fast preview of the timing only. RIFE / optical-flow frames and motion blur are rendered at export.
                 VStack {
-                    Spacer()
                     HStack {
-                        Spacer()
-                        Text("Preview: timing only. RIFE, flow and blur render on export")
+                        Text("Timing preview · effects render on export")
                             .font(.system(size: 9, weight: .semibold)).foregroundColor(Color.white.opacity(0.75))
                             .padding(.horizontal, 6).padding(.vertical, 3)
                             .background(Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        Spacer()
                     }
+                    Spacer()
                 }.padding(6)
             }
         }
@@ -161,11 +161,15 @@ struct SpeedEditorView: View {
     }
 
     private var actionRow: some View {
-        HStack(spacing: 8) {
-            actionChip("Split", "scissors") { timeline.splitAction(at: player.progress) }
-            actionChip("Reverse", "arrow.left.arrow.right") { timeline.reverseSelected(orAt: player.progress) }
-            actionChip("Freeze", "snowflake") { timeline.freezeAction(at: player.progress) }
-            actionChip("Delete", "trash") { timeline.deleteSelected(orAt: player.progress) }
+        let p = player.progress
+        let onBoundary = timeline.pieces.contains { abs($0.from - p) < 0.004 || abs($0.to - p) < 0.004 }
+        return HStack(spacing: 8) {
+            actionChip("Split", "scissors", enabled: !onBoundary) { timeline.splitAction(at: p) }
+            actionChip("Reverse", "arrow.left.arrow.right") { timeline.reverseSelected(orAt: p) }
+            actionChip("Freeze", "snowflake") { timeline.freezeAction(at: p) }
+            Rectangle().fill(Color.white.opacity(0.18)).frame(width: 1, height: 28)
+            actionChip("Delete", "trash", enabled: timeline.pieces.count > 1, tint: Color.red) { timeline.deleteSelected(orAt: p) }
+                .frame(width: 96)
         }
     }
 
@@ -255,15 +259,15 @@ struct SpeedEditorView: View {
         }.buttonStyle(PressStyle()).opacity(enabled ? 1 : 0.35).disabled(!enabled)
     }
 
-    func actionChip(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
+    func actionChip(_ title: String, _ icon: String, enabled: Bool = true, tint: Color? = nil, action: @escaping () -> Void) -> some View {
         Button { Haptic.tap(); action() } label: {
             HStack(spacing: 5) {
                 Image(systemName: icon).font(.system(size: 11, weight: .semibold))
                 Text(title).font(.system(size: 12, weight: .semibold))
             }
-            .foregroundColor(.white).frame(maxWidth: .infinity).padding(.vertical, 8)
-            .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-        }.buttonStyle(PressStyle())
+            .foregroundColor(tint ?? .white).frame(maxWidth: .infinity).padding(.vertical, 13)
+            .background((tint ?? .white).opacity(tint == nil ? 0.09 : 0.16), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }.buttonStyle(PressStyle()).opacity(enabled ? 1 : 0.35).disabled(!enabled)
     }
 
     func roundButton(_ name: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
