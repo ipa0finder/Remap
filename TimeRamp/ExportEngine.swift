@@ -524,10 +524,6 @@ final class ExportJob: ObservableObject {
                 let balancedDiv = mp > 1.2 ? 2 : 1
                 let fastDiv = mp > 3.0 ? 4 : (mp > 0.5 ? 2 : 1)
                 rife?.flowDivisor = opts.quality == .max ? 1 : (opts.quality == .balanced ? balancedDiv : fastDiv)
-                // Anime on the GPU: one step smaller than the CPU size (about 56% to 75% fewer pixels through the nets). Max stays full size.
-                if opts.mode == .anime, opts.useGPU, RIFEInterpolator.gpuAvailable(), opts.quality != .max, let d = rife?.flowDivisor {
-                    rife?.flowDivisor = min(d + 1, 4)
-                }
                 // Anime model: every grid frame is one network run. 3 levels = up to 7 runs per pair, so only Max pays for it.
                 rife?.animeDepth = opts.quality == .max ? 3 : 2
             } catch {
