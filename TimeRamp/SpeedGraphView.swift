@@ -22,6 +22,26 @@ struct SpeedGraphView: View {
     }
 
     var body: some View {
+        VStack(spacing: 8) {
+            graphCard
+            HStack(spacing: 6) {
+                let key = curve.keys.first { $0.id == selected }
+                chip("Easy Ease", enabled: key != nil) { if let k = key { curve.easyEase(k.id) } }
+                chip(key?.broken == true ? "Handles: broken" : "Handles: linked", on: key?.broken == true, enabled: key != nil) { if let k = key { curve.toggleBreak(k.id) } }
+                chip("Lock duration", on: curve.lockDuration) { curve.lockDuration.toggle() }
+            }
+        }
+    }
+
+    private func chip(_ title: String, on: Bool = false, enabled: Bool = true, _ action: @escaping () -> Void) -> some View {
+        Button { Haptic.tick(); action() } label: {
+            Text(title).font(.system(size: 12, weight: .semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
+                .background(on ? Theme.cyan.opacity(0.35) : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(PressStyle()).opacity(enabled ? 1 : 0.4).disabled(!enabled)
+    }
+
+    private var graphCard: some View {
         GeometryReader { geo in
             let W = geo.size.width * zoom
             ScrollView(.horizontal, showsIndicators: false) { graph(W).frame(width: W, height: H + ruler) }
