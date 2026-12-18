@@ -9,6 +9,7 @@ struct Keyframe: Identifiable, Equatable {
     var v: Double
     var inH = Handle(dt: -0.06, dv: 0)
     var outH = Handle(dt: 0.06, dv: 0)
+    var broken = false      // false: handles stay collinear (continuous speed through the key, like AE). true: each handle moves alone.
 }
 
 final class SpeedCurve: ObservableObject {
@@ -16,8 +17,11 @@ final class SpeedCurve: ObservableObject {
     static let shared = SpeedCurve()
 
     @Published var keys: [Keyframe] = SpeedCurve.flat()
+    /// Lock duration: while on, edits redistribute the other keys' speeds so the clip's output length stays what it was.
+    @Published var lockDuration = false { didSet { lockTarget = nil } }
+    private var lockTarget: Double?
     static func flat() -> [Keyframe] { [Keyframe(t: 0, v: 0), Keyframe(t: 1, v: 0)] }
-    func reset() { keys = Self.flat() }
+    func reset() { keys = Self.flat(); lockTarget = nil }
 
     static func bez(_ p0: Double, _ p1: Double, _ p2: Double, _ p3: Double, _ u: Double) -> Double {
         let m = 1 - u
@@ -54,14 +58,17 @@ final class SpeedCurve: ObservableObject {
 
     func move(_ id: UUID, t: Double, v: Double) {
         guard let i = keys.firstIndex(where: { $0.id == id }) else { return }
+        if lockDuration && lockTarget == nil { lockTarget = outputDuration(source: 1) }
         keys[i].v = min(max(v, -1), 1)
         if i > 0 && i < keys.count - 1 {
             keys[i].t = min(max(t, keys[i - 1].t + 0.01), keys[i + 1].t - 0.01)
         }
+        compensate(except: id)
     }
 
     func setHandle(_ id: UUID, out: Bool, dt: Double, dv: Double) {
         guard let i = keys.firstIndex(where: { $0.id == id }) else { return }
+        if lockDuration && lockTarget == nil { lockTarget = outputDuration(source: 1) }
         if out, i < keys.count - 1 {
             let w = keys[i + 1].t - keys[i].t
             keys[i].outH = Handle(dt: min(max(dt, 0), w / 2), dv: dv)
@@ -69,6 +76,46 @@ final class SpeedCurve: ObservableObject {
             let w = keys[i].t - keys[i - 1].t
             keys[i].inH = Handle(dt: max(min(dt, 0), -w / 2), dv: dv)
         }
+        if !keys[i].broken { align(i, followOut: out) }
+        compensate(except: id)
+    }
+
+    /// Continuous key: the other handle takes the dragged handle's slope and keeps its own influence (length).
+    private func align(_ i: Int, followOut: Bool) {
+        guard i > 0, i < keys.count - 1 else { return }
+        let src = followOut ? keys[i].outH : keys[i].inH
+        guard abs(src.dt) > 1e-4 else { return }
+        let slope = src.dv / src.dt
+        if followOut { keys[i].inH.dv = slope * keys[i].inH.dt } else { keys[i].outH.dv = slope * keys[i].outH.dt }
+    }
+
+    func toggleBreak(_ id: UUID) {
+        guard let i = keys.firstIndex(where: { $0.id == id }) else { return }
+        keys[i].broken.toggle()
+        if !keys[i].broken { align(i, followOut: true) }
+    }
+
+    /// Easy Ease: flat slope with 33% influence into and out of the key.
+    func easyEase(_ id: UUID) {
+        guard let i = keys.firstIndex(where: { $0.id == id }) else { return }
+        if lockDuration && lockTarget == nil { lockTarget = outputDuration(source: 1) }
+        if i < keys.count - 1 { keys[i].outH = Handle(dt: 0.33 * (keys[i + 1].t - keys[i].t), dv: 0) }
+        if i > 0 { keys[i].inH = Handle(dt: -0.33 * (keys[i].t - keys[i - 1].t), dv: 0) }
+        compensate(except: id)
+    }
+
+    /// Bisection on a log-speed offset for every other key so the output length returns to the locked value.
+    private func compensate(except id: UUID) {
+        guard lockDuration, let target = lockTarget else { return }
+        let base = keys
+        func apply(_ d: Double) { for i in keys.indices where keys[i].id != id { keys[i].v = min(max(base[i].v + d, -1), 1) } }
+        var lo = -1.0, hi = 1.0
+        for _ in 0..<16 {
+            let m = (lo + hi) / 2
+            apply(m)
+            if outputDuration(source: 1) > target { lo = m } else { hi = m }
+        }
+        apply((lo + hi) / 2)
     }
 
     @discardableResult
@@ -86,10 +133,12 @@ final class SpeedCurve: ObservableObject {
     func remove(_ id: UUID) {
         guard let i = keys.firstIndex(where: { $0.id == id }), i > 0, i < keys.count - 1 else { return }
         keys.remove(at: i)
+        lockTarget = nil
     }
 
     /// points are (t, log10 speed); flat tangents.
     func preset(_ pts: [(Double, Double)]) {
+        lockTarget = nil
         keys = pts.map { Keyframe(t: $0.0, v: $0.1, inH: Handle(dt: -0.08, dv: 0), outH: Handle(dt: 0.08, dv: 0)) }
     }
 }
