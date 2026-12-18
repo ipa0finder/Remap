@@ -47,7 +47,8 @@ public:
 #endif
     }
 #if NCNN_VULKAN
-    ncnn::Pipeline* pipe = nullptr;
+    ncnn::Pipeline* pipe = nullptr;     // fp32 buffers (RIFE v4)
+    ncnn::Pipeline* pipe16 = nullptr;   // fp16 buffers (anime nets only)
     int create_pipeline(const ncnn::Option& opt) override {
         if (!vkdev || !opt.use_vulkan_compute) return 0;
         static const char src[] = R"(#version 450
@@ -72,20 +73,49 @@ void main() {
         if (ncnn::compile_spirv_module(src, opt, spirv) != 0) return -1;
         pipe = new ncnn::Pipeline(vkdev);
         pipe->set_optimal_local_size_xyz();
-        return pipe->create(spirv.data(), spirv.size() * 4, std::vector<ncnn::vk_specialization_type>());
+        int rc = pipe->create(spirv.data(), spirv.size() * 4, std::vector<ncnn::vk_specialization_type>());
+        if (rc != 0 || !opt.use_fp16_storage) return rc;
+        // Same warp for half-precision blobs. Failing to build it is not fatal; forward() reports it.
+        static const char src16[] = R"(#version 450
+#extension GL_EXT_shader_16bit_storage: require
+layout (local_size_x_id = 233, local_size_y_id = 234, local_size_z_id = 235) in;
+layout (binding = 0) readonly buffer I { float16_t a[]; };
+layout (binding = 1) readonly buffer F { float16_t f[]; };
+layout (binding = 2) writeonly buffer O { float16_t o[]; };
+layout (push_constant) uniform P { int w; int h; int c; int istep; int fstep; int ostep; } p;
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y), q = int(gl_GlobalInvocationID.z);
+    if (x >= p.w || y >= p.h || q >= p.c) return;
+    int i = y * p.w + x;
+    float sx = clamp(float(x) + float(f[i]), 0.0, float(p.w - 1));
+    float sy = clamp(float(y) + float(f[p.fstep + i]), 0.0, float(p.h - 1));
+    int x0 = int(sx), y0 = int(sy), x1 = min(x0 + 1, p.w - 1), y1 = min(y0 + 1, p.h - 1);
+    int b = q * p.istep;
+    float top = mix(float(a[b + y0 * p.w + x0]), float(a[b + y0 * p.w + x1]), sx - float(x0));
+    float bot = mix(float(a[b + y1 * p.w + x0]), float(a[b + y1 * p.w + x1]), sx - float(x0));
+    o[q * p.ostep + i] = float16_t(mix(top, bot, sy - float(y0)));
+})";
+        std::vector<uint32_t> spirv16;
+        if (ncnn::compile_spirv_module(src16, opt, spirv16) != 0) return 0;
+        pipe16 = new ncnn::Pipeline(vkdev);
+        pipe16->set_optimal_local_size_xyz();
+        if (pipe16->create(spirv16.data(), spirv16.size() * 4, std::vector<ncnn::vk_specialization_type>()) != 0) { delete pipe16; pipe16 = nullptr; }
+        return 0;
     }
-    int destroy_pipeline(const ncnn::Option&) override { delete pipe; pipe = nullptr; return 0; }
+    int destroy_pipeline(const ncnn::Option&) override { delete pipe; pipe = nullptr; delete pipe16; pipe16 = nullptr; return 0; }
     int forward(const std::vector<ncnn::VkMat>& bottoms, std::vector<ncnn::VkMat>& tops, ncnn::VkCompute& cmd, const ncnn::Option& opt) const override {
         const ncnn::VkMat& img = bottoms[0];
         const ncnn::VkMat& flow = bottoms[1];
         ncnn::VkMat& out = tops[0];
-        out.create(img.w, img.h, img.c, (size_t)4u, 1, opt.blob_vkallocator);
+        const bool useHalf = img.elemsize == 2u;
+        if (useHalf && !pipe16) return -1;
+        out.create(img.w, img.h, img.c, useHalf ? (size_t)2u : (size_t)4u, 1, opt.blob_vkallocator);
         if (out.empty()) return -100;
         std::vector<ncnn::VkMat> bindings = { img, flow, out };
         std::vector<ncnn::vk_constant_type> k(6);
         k[0].i = img.w; k[1].i = img.h; k[2].i = img.c;
         k[3].i = (int)img.cstep; k[4].i = (int)flow.cstep; k[5].i = (int)out.cstep;
-        cmd.record_pipeline(pipe, bindings, k, out);
+        cmd.record_pipeline(useHalf ? pipe16 : pipe, bindings, k, out);
         return 0;
     }
 #endif
@@ -307,15 +337,16 @@ BOOL FindModel(NSString *root, NSString *marker, NSString **paramOut, NSString *
 }
 
 // Returns nil on success, otherwise an error message.
-NSString *LoadNet(ncnn::Net& net, NSString *root, NSString *marker, NSString *label, BOOL useGPU) {
-    (void)useGPU;
+NSString *LoadNet(ncnn::Net& net, NSString *root, NSString *marker, NSString *label, BOOL useGPU, BOOL useHalf = NO) {
+    (void)useGPU; (void)useHalf;
     int cores = 0; size_t coresSize = sizeof(cores);     // performance cores only: efficiency cores make every layer wait
     if (sysctlbyname("hw.perflevel0.physicalcpu", &cores, &coresSize, NULL, 0) == 0 && cores > 0) net.opt.num_threads = cores;
 #if NCNN_VULKAN
     if (useGPU && ncnn::get_gpu_count() > 0) {
         net.opt.use_vulkan_compute = true;
         net.set_vulkan_device(0);
-        net.opt.use_fp16_packed = false; net.opt.use_fp16_storage = false;   // the warp shader reads fp32
+        // Half precision only for the anime nets; RIFE v4 keeps its fast fp32 path untouched.
+        net.opt.use_fp16_packed = useHalf; net.opt.use_fp16_storage = useHalf;
         net.opt.use_fp16_arithmetic = false;
     }
 #endif
@@ -464,9 +495,9 @@ bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, fl
         if (model == RIFEModelKindV4) {
             msg = LoadNet(_flow, directory, @"in2", @"RIFE v4 model", gpu);
         } else if (model == RIFEModelKindAnime) {
-            msg = LoadNet(_flow, directory, @"input0", @"Anime flownet", gpu);
-            if (!msg) msg = LoadNet(_ctx, directory, @"flow.1", @"Anime contextnet", gpu);
-            if (!msg) msg = LoadNet(_fusion, directory, @"img0", @"Anime fusionnet", gpu);
+            msg = LoadNet(_flow, directory, @"input0", @"Anime flownet", gpu, gpu);
+            if (!msg) msg = LoadNet(_ctx, directory, @"flow.1", @"Anime contextnet", gpu, gpu);
+            if (!msg) msg = LoadNet(_fusion, directory, @"img0", @"Anime fusionnet", gpu, gpu);
         } else {
             msg = @"Unknown RIFE model";
         }
