@@ -158,6 +158,15 @@ final class PlayerModel: ObservableObject {
         speedNow = abs(m.sourceTime(atOutputTime: b) - m.sourceTime(atOutputTime: a)) / (b - a)
     }
 
+    // Frame-accurate readouts and stepping, all derived from one source frame index.
+    var outputTimeNow: Double { outTime }
+    var sourceFrame: Int { Int((progress * duration * fps).rounded()) }
+    func stepFrame(_ d: Int) {
+        let total = duration * fps
+        guard total > 0 else { return }
+        seek(Double(sourceFrame + d) / total)
+    }
+
     func seek(_ p: Double) {
         guard hasVideo, !frames.isEmpty else { return }
         let q = min(max(p, 0), 1)
