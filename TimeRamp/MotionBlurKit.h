@@ -18,6 +18,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)interpolate:(CVPixelBufferRef)a b:(CVPixelBufferRef)b flowAB:(CVPixelBufferRef)flowAB flowBA:(CVPixelBufferRef)flowBA
                sign:(float)sign t:(float)t smooth:(float)smooth edge:(float)edge output:(CVPixelBufferRef)output;
 
+/// Share of pixels (0...1) of the last interpolate call that failed the forward-backward flow check and were pulled from one frame only.
++ (float)lastOcclusionRatio;
+
 /// The camera move hidden in a flow field: median vector in flow-grid pixels, and the share of vectors that agree with it (1 = a rigid pan).
 + (BOOL)globalMotion:(CVPixelBufferRef)flow x:(float *)gx y:(float *)gy coverage:(float *)coverage;
 @end
