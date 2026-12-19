@@ -1,5 +1,6 @@
 #import "MotionBlurKit.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -146,20 +147,45 @@ inline void SnapToGlobal(float& fx, float& fy, float gx, float gy, float tol) {
 // Flow from the in-between frame to each neighbour uses Super SloMo's linear combination of the two flows:
 //   F_t0 = -(1-t) t F_01 + t^2 F_10      F_t1 = (1-t)^2 F_01 - t (1-t) F_10
 // g01 / g10 are the global (camera) flows in flow-grid pixels; snapTol is in output pixels.
+// Occlusion statistics of the last interpolate call (share of pixels whose forward/backward flows disagree).
+static std::atomic<long> gOcc(0), gPix(0);
+
+inline float PixLuma(const uint8_t* p) { return 0.25f * p[0] + 0.5f * p[1] + 0.25f * p[2]; }
+
+// Edge-aware flow regularization (joint bilateral): a pixel's vector is averaged with its four grid neighbours, each weighted by how similar the
+// image is there. Inside flat fills vectors stay smooth; across a dark ink line the weight collapses so vectors do not bleed over it.
+inline void FlowEdgeAware(const float* f, int fw, int fh, int fstride, float gx, float gy, float step,
+                          const uint8_t* img, int w, int h, int istride, int x, int y, float reg, float* o) {
+    float v0[2]; FlowAt(f, fw, fh, fstride, gx, gy, v0);
+    if (reg <= 0.01f) { o[0] = v0[0]; o[1] = v0[1]; return; }
+    const float l0 = PixLuma(img + y * istride + x * 4);
+    const int s = std::max(1, (int)std::ceil(step));
+    static const int dx[4] = { -1, 1, 0, 0 }, dy[4] = { 0, 0, -1, 1 };
+    float sx = v0[0], sy = v0[1], sw = 1.f;
+    for (int k = 0; k < 4; k++) {
+        const int nx = std::min(std::max(x + dx[k] * s, 0), w - 1), ny = std::min(std::max(y + dy[k] * s, 0), h - 1);
+        const float wgt = reg * std::exp(-std::fabs(PixLuma(img + ny * istride + nx * 4) - l0) / 12.f);
+        float vn[2]; FlowAt(f, fw, fh, fstride, gx + (float)dx[k], gy + (float)dy[k], vn);
+        sx += wgt * vn[0]; sy += wgt * vn[1]; sw += wgt;
+    }
+    o[0] = sx / sw; o[1] = sy / sw;
+}
+
 inline void FlowInterpolateRGBA(const uint8_t* a, const uint8_t* b, int w, int h, int astride, int bstride,
                                 const float* fab, int abw, int abh, int abstride, float g01x, float g01y,
                                 const float* fba, int baw, int bah, int bastride, float g10x, float g10y,
-                                float snapTol, float occlRange, float sign, float t, uint8_t* dst, int dstride) {
+                                float snapTol, float occlRange, float reg, float sign, float t, uint8_t* dst, int dstride) {
     const float abfx = (float)abw / (float)w, abfy = (float)abh / (float)h, abvx = (float)w / (float)abw, abvy = (float)h / (float)abh;
     const float bafx = (float)baw / (float)w, bafy = (float)bah / (float)h, bavx = (float)w / (float)baw, bavy = (float)h / (float)bah;
     const float maxMove = 0.2f * (float)std::max(w, h);
     const float c01 = (1.f - t) * t, c10 = t * t, c11 = (1.f - t) * (1.f - t);
     const float G01x = g01x * abvx * sign, G01y = g01y * abvy * sign, G10x = g10x * bavx * sign, G10y = g10y * bavy * sign;
     ParallelRows(h, [=](int y) {
+        long occRow = 0;
         for (int x = 0; x < w; x++) {
             float v01[2], v10[2];
-            FlowAt(fab, abw, abh, abstride, ((float)x + 0.5f) * abfx - 0.5f, ((float)y + 0.5f) * abfy - 0.5f, v01);
-            FlowAt(fba, baw, bah, bastride, ((float)x + 0.5f) * bafx - 0.5f, ((float)y + 0.5f) * bafy - 0.5f, v10);
+            FlowEdgeAware(fab, abw, abh, abstride, ((float)x + 0.5f) * abfx - 0.5f, ((float)y + 0.5f) * abfy - 0.5f, abvx, a, w, h, astride, x, y, reg, v01);
+            FlowEdgeAware(fba, baw, bah, bastride, ((float)x + 0.5f) * bafx - 0.5f, ((float)y + 0.5f) * bafy - 0.5f, bavx, b, w, h, bstride, x, y, reg, v10);
             float f01x = v01[0] * abvx * sign, f01y = v01[1] * abvy * sign;
             float f10x = v10[0] * bavx * sign, f10y = v10[1] * bavy * sign;
             SnapToGlobal(f01x, f01y, G01x, G01y, snapTol);
@@ -177,6 +203,22 @@ inline void FlowInterpolateRGBA(const uint8_t* a, const uint8_t* b, int w, int h
             }
             SampleRGBA(a, w, h, astride, (float)x + t0x, (float)y + t0y, ca);
             SampleRGBA(b, w, h, bstride, (float)x + t1x, (float)y + t1y, cb);
+            // Forward-backward check: the backward flow where the forward vector lands should point back. If not, that frame has no match here.
+            float pb[2], pf[2];
+            FlowAt(fba, baw, bah, bastride, ((float)x + f01x + 0.5f) * bafx - 0.5f, ((float)y + f01y + 0.5f) * bafy - 0.5f, pb);
+            FlowAt(fab, abw, abh, abstride, ((float)x + f10x + 0.5f) * abfx - 0.5f, ((float)y + f10y + 0.5f) * abfy - 0.5f, pf);
+            const float e01 = std::hypot(f01x + pb[0] * bavx * sign, f01y + pb[1] * bavy * sign);
+            const float e10 = std::hypot(f10x + pf[0] * abvx * sign, f10y + pf[1] * abvy * sign);
+            const float thr = 1.f + 0.05f * std::max(std::hypot(f01x, f01y), std::hypot(f10x, f10y));
+            const bool occA = e01 > thr, occB = e10 > thr;
+            if (occA || occB) {
+                occRow++;
+                const float* pick = (occA && occB) ? (t < 0.5f ? ca : cb) : (occA ? ca : cb);   // use the frame that still has the pixel
+                float un[4];
+                if (occA && occB) SampleRGBA(t < 0.5f ? a : b, w, h, t < 0.5f ? astride : bstride, (float)x, (float)y, un);
+                for (int c = 0; c < 4; c++) { out[c] = (occA && occB) ? un[c] : pick[c]; o[c] = (uint8_t)(std::min(std::max(out[c], 0.f), 255.f) + 0.5f); }
+                continue;
+            }
             // Both samples should show the same thing. If not, the pixel is occluded in one frame: trust the nearer frame.
             const float diff = std::fabs(LumaOf(ca) - LumaOf(cb));
             const float conf = std::min(std::max(1.f - (diff - 8.f) / occlRange, 0.f), 1.f);
@@ -187,6 +229,7 @@ inline void FlowInterpolateRGBA(const uint8_t* a, const uint8_t* b, int w, int h
                 o[c] = (uint8_t)(std::min(std::max(out[c], 0.f), 255.f) + 0.5f);
             }
         }
+        gOcc += occRow; gPix += w;
     });
 }
 // END_FLOWINTERP
@@ -251,11 +294,12 @@ inline void FlowInterpolateRGBA(const uint8_t* a, const uint8_t* b, int w, int h
     GlobalMotion(pab, abw, abh, abs_, 0.006f * (float)abw, &g1x, &g1y, &c1);
     GlobalMotion(pba, baw, bah, bas_, 0.006f * (float)baw, &g2x, &g2y, &c2);
     const int ow = (int)CVPixelBufferGetWidth(output), oh = (int)CVPixelBufferGetHeight(output);
+    gOcc = 0; gPix = 0;
     FlowInterpolateRGBA((const uint8_t *)CVPixelBufferGetBaseAddress(a), (const uint8_t *)CVPixelBufferGetBaseAddress(b), ow, oh,
                         (int)CVPixelBufferGetBytesPerRow(a), (int)CVPixelBufferGetBytesPerRow(b),
                         pab, abw, abh, abs_, g1x, g1y, pba, baw, bah, bas_, g2x, g2y,
                         0.003f * (float)std::max(ow, oh) * (0.25f + 1.5f * std::min(std::max(smooth, 0.f), 1.f)),
-                        60.f - 40.f * std::min(std::max(edge, 0.f), 1.f), sign, std::min(std::max(t, 0.f), 1.f),
+                        60.f - 40.f * std::min(std::max(edge, 0.f), 1.f), std::min(std::max(smooth, 0.f), 1.f), sign, std::min(std::max(t, 0.f), 1.f),
                         (uint8_t *)CVPixelBufferGetBaseAddress(output), (int)CVPixelBufferGetBytesPerRow(output));
     CVPixelBufferUnlockBaseAddress(output, 0);
     CVPixelBufferUnlockBaseAddress(flowBA, kCVPixelBufferLock_ReadOnly);
@@ -264,6 +308,8 @@ inline void FlowInterpolateRGBA(const uint8_t* a, const uint8_t* b, int w, int h
     CVPixelBufferUnlockBaseAddress(a, kCVPixelBufferLock_ReadOnly);
     return YES;
 }
+
++ (float)lastOcclusionRatio { const long n = gPix.load(); return n > 0 ? (float)gOcc.load() / (float)n : 0.f; }
 
 + (BOOL)globalMotion:(CVPixelBufferRef)flow x:(float *)gx y:(float *)gy coverage:(float *)coverage {
     if (CVPixelBufferGetPixelFormatType(flow) != kCVPixelFormatType_TwoComponent32Float) return NO;
