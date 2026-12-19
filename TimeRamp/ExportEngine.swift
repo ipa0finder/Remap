@@ -31,6 +31,7 @@ struct ExportOptions: Equatable {
     var previewCenter: Double? = nil     // source position 0...1 to render around, nil = the whole clip
     var previewSeconds = 2.0
     var previewMaxSide = 0               // longest side in pixels, 0 = full size
+    var trimTail = true                  // cut a creeping end that no longer moves the picture (explicit freezes are kept)
     var speedScale = 1.0                 // 0.5 = the whole edit plays twice as long; the project's curve and graph are not changed
 }
 
@@ -432,7 +433,7 @@ final class ExportJob: ObservableObject {
 
     /// Main thread. The curve and timeline are copied so later edits can't race the render.
     func start(url: URL, curve: SpeedCurve, timeline: Timeline, options: ExportOptions, qos: DispatchQoS.QoSClass = .userInitiated) {
-        let snap = SpeedCurve(); snap.keys = curve.keys
+        let snap = SpeedCurve(); snap.keys = curve.keys; snap.arcBlend = curve.arcBlend
         let tl = timeline.copy()
         running = true; resultURL = nil; errorText = nil; progress = 0; status = "Analyzing…"
         lock.lock(); cancelled = false; lock.unlock()
@@ -480,7 +481,7 @@ final class ExportJob: ObservableObject {
 
         let srcFPS = Double(analysis.frameCount) / duration
         let outFPS = opts.outputFPS > 0 ? opts.outputFPS : (opts.outputFPS < 0 ? srcFPS * -opts.outputFPS : srcFPS)
-        let mapper = SpeedCurveMapper(curve: curve, timeline: timeline, sourceDuration: duration, sourceFPS: srcFPS, outputFPS: outFPS, speedScale: opts.speedScale)
+        let mapper = SpeedCurveMapper(curve: curve, timeline: timeline, sourceDuration: duration, sourceFPS: srcFPS, outputFPS: outFPS, speedScale: opts.speedScale, trimTail: opts.trimTail)
         let total = mapper.outputFrameCount
         // Live preview window: the output frames around the playhead, picked with the same time map the export uses.
         var n0 = 0, n1 = total
@@ -811,6 +812,7 @@ final class ExportJob: ObservableObject {
         summaryText += opts.includeAudio ? (audio != nil ? " · audio on" : " · no audio track") : " · audio off"
         if rifeFailed { summaryText += " · AI failed: \(rifeError)" }
         if synthDone > 0 { summaryText += String(format: " · %.2f s per synthesized frame, %@", synthSeconds / Double(synthDone), opts.useGPU && RIFEInterpolator.gpuAvailable() ? "GPU" : "CPU") }
+        summaryText += String(format: " · tail hold %.2fs%@ · curve arc %d%%", mapper.tailHold, mapper.tailTrimmed > 0 ? String(format: " (trimmed %.2fs)", mapper.tailTrimmed) : "", Int(curve.arcBlend * 100))
         summaryText += note
         DispatchQueue.main.async { self.summary = summaryText }
         return outURL
