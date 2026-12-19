@@ -643,6 +643,7 @@ final class ExportJob: ObservableObject {
         var flowSeconds = 0.0
         var guardFrames = 0
         var peakMB = 0
+        var occlSum = 0.0, occFrames = 0
         func timed<T>(_ work: () -> T) -> T { let t0 = Date(); defer { flowSeconds += Date().timeIntervalSince(t0) }; return work() }
         func loadPairFlows(_ ia: Int, _ fa: CVPixelBuffer, _ ib: Int, _ fb: CVPixelBuffer) {
             let key = (Int64(ia) << 32) | Int64(ib)
@@ -704,6 +705,7 @@ final class ExportJob: ObservableObject {
                 var done = false
                 watch?.mark("frame \(n - n0 + 1): synthesis, source \(plan.a)-\(plan.b) t=\(plan.t)")
                 let synthStart = Date()
+                let flowBefore = flowFrames
                 if opts.panLock && (opts.mode == .rife || opts.mode == .anime) {
                     // Camera pans: RIFE re-draws the picture and bends thin lines. When the whole frame moves together, shift it rigidly instead.
                     // Finding out is cheap (one 320 px flow per source pair, cached); the full-size flows are only computed for real pans.
@@ -743,6 +745,7 @@ final class ExportJob: ObservableObject {
                 outBuf = dstBuf
                 synthDone += 1
                 aiSeconds = max(Date().timeIntervalSince(synthStart) - flowSeconds, 0)
+                if flowFrames > flowBefore { occlSum += Double(MotionBlurKit.lastOcclusionRatio()); occFrames += 1 }
                 synthSeconds += Date().timeIntervalSince(synthStart)
                 lastPlan = plan
                 lastBuf = dstBuf
@@ -826,7 +829,7 @@ final class ExportJob: ObservableObject {
         if synthDone > 0 { summaryText += String(format: " · %.2f s per synthesized frame, %@", synthSeconds / Double(synthDone), opts.useGPU && RIFEInterpolator.gpuAvailable() ? "GPU" : "CPU") }
         summaryText += String(format: " · tail hold %.2fs%@ · curve arc %d%%", mapper.tailHold, mapper.tailTrimmed > 0 ? String(format: " (trimmed %.2fs)", mapper.tailTrimmed) : "", Int(curve.arcBlend * 100))
         summaryText += " · \(opts.mode) \(opts.useGPU && RIFEInterpolator.gpuAvailable() ? (opts.mode == .anime ? "GPU fp16" : "GPU fp32") : "CPU fp32") · work 1/\(rife?.flowDivisor ?? 1) · guards flash+swap \(opts.sceneCuts ? "on" : "off")"
-        summaryText += " · cuts \(analysis.isCut.filter { $0 }.count), fast swaps \(analysis.isSwap.filter { $0 }.count) · peak RAM \(peakMB) MB"
+        summaryText += " · cuts \(analysis.isCut.filter { $0 }.count), fast swaps \(analysis.isSwap.filter { $0 }.count) · peak RAM \(peakMB) MB · occlusion \(occFrames > 0 ? String(format: "%.1f%%", occlSum / Double(occFrames) * 100) : "n/a")"
         summaryText += note
         DispatchQueue.main.async { self.summary = summaryText }
         return outURL
