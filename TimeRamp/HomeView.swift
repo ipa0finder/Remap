@@ -17,7 +17,11 @@ private let sky = Color(red: 0.22, green: 0.714, blue: 1.0)      // #38B6FF
 struct HomeView: View {
     @EnvironmentObject var player: PlayerModel
     @State private var pick: PhotosPickerItem?
+    @EnvironmentObject var curve: SpeedCurve
+    @EnvironmentObject var timeline: Timeline
     @State private var editor = false
+    @State private var choosing = false
+    @State private var flowPage = false
     @State private var toast: String?
 
     var body: some View {
@@ -45,6 +49,13 @@ struct HomeView: View {
             if editor {
                 SpeedEditorView(onClose: closeEditor).transition(.move(edge: .bottom)).zIndex(1)
             }
+            if choosing {
+                WorkflowChoiceView(
+                    onRemap: { withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) { choosing = false; editor = true } },
+                    onFlow: { choosing = false; flowPage = true },
+                    onClose: { withAnimation(.easeOut(duration: 0.2)) { choosing = false } })
+                    .transition(.opacity).zIndex(3)
+            }
             if let t = toast {
                 Text(t).font(.system(size: 14, weight: .medium))
                     .padding(.horizontal, 18).padding(.vertical, 11)
@@ -52,6 +63,15 @@ struct HomeView: View {
                     .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, 36)
                     .transition(.move(edge: .bottom).combined(with: .opacity)).zIndex(2)
             }
+        }
+        .fullScreenCover(isPresented: $flowPage) {
+            NavigationStack {
+                FlowframesPage(workflow: true) { url in
+                    player.load(url); flowPage = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { withAnimation { editor = true } }
+                }
+            }
+            .environmentObject(curve).environmentObject(timeline).environmentObject(player).preferredColorScheme(.dark)
         }
         .onChange(of: pick) { item in
             Task { if let m = try? await item?.loadTransferable(type: Movie.self) { player.load(m.url); Haptic.thud() } }
@@ -91,7 +111,7 @@ struct HomeView: View {
                     .padding(.top, 11).padding(.leading, 12)
             }
             .frame(width: width, height: 96)
-            .frame(maxWidth: width == nil ? .infinity : nil)
+            .frame(maxWidth: width == nil ? CGFloat.infinity : nil)
             .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         }
         .buttonStyle(PressStyle())
@@ -107,7 +127,8 @@ struct HomeView: View {
     func open(_ t: Tool) {
         Haptic.tap()
         if t.live {
-            withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) { editor = true }
+            if player.hasVideo { withAnimation(.easeOut(duration: 0.2)) { choosing = true } }
+            else { withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) { editor = true } }
         } else {
             withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) { toast = "\(t.title.replacingOccurrences(of: "\n", with: " ")) is coming soon" }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { withAnimation(.easeOut(duration: 0.25)) { toast = nil } }
@@ -181,6 +202,10 @@ struct TileArt: View {
             func label(_ t: String, _ x: CGFloat, _ y: CGFloat, _ sz: CGFloat) {
                 ctx.draw(Text(t).font(.system(size: sz, weight: .bold)).foregroundColor(col), at: P(x, y))
             }
+            func polar(_ r: CGFloat, _ deg: CGFloat) -> (CGFloat, CGFloat) {
+                let rad = deg * CGFloat.pi / 180
+                return (50 + r * cos(rad), 66 + r * sin(rad))
+            }
             switch kind {
             case .bezier:
                 var p = Path(); p.move(to: P(6, 82)); p.addCurve(to: P(94, 20), control1: P(46, 86), control2: P(50, 16))
@@ -199,17 +224,25 @@ struct TileArt: View {
                 label("HD", 41, 51, 16)
             case .gauge:
                 var p = Path(); var a: CGFloat = 180
-                while a <= 360 { let q = P(50 + 40 * cos(a * .pi / 180), 66 + 40 * sin(a * .pi / 180)); a == 180 ? p.move(to: q) : p.addLine(to: q); a += 6 }
-                ctx.stroke(p, with: .color(col), style: st)
-                for ang in stride(from: CGFloat(200), through: 340, by: 30) {
-                    line([(50 + 32 * cos(ang * .pi / 180), 66 + 32 * sin(ang * .pi / 180)), (50 + 40 * cos(ang * .pi / 180), 66 + 40 * sin(ang * .pi / 180))])
+                while a <= 360 {
+                    let pt = polar(40, a); let q = P(pt.0, pt.1)
+                    if a == 180 { p.move(to: q) } else { p.addLine(to: q) }
+                    a += 6
                 }
+                ctx.stroke(p, with: .color(col), style: st)
+                var ang: CGFloat = 200
+                while ang <= 340 { line([polar(32, ang), polar(40, ang)]); ang += 30 }
                 line([(50, 66), (70, 42)]); dot(50, 66, 4, fill: true); label("FPS", 50, 84, 13)
             case .crt:
                 box(12, 28, 76, 52, 8); line([(38, 28), (28, 12)]); line([(62, 28), (72, 12)]); line([(30, 88), (70, 88)])
                 for y in [42, 54, 66] as [CGFloat] {
                     var p = Path(); var x: CGFloat = 22
-                    while x <= 78 { let q = P(x, y + 3 * sin((x - 22) / 14 * 2 * .pi)); x == 22 ? p.move(to: q) : p.addLine(to: q); x += 2 }
+                    while x <= 78 {
+                        let phase: CGFloat = (x - 22) / 14 * 2 * CGFloat.pi
+                        let q = P(x, y + 3 * sin(phase))
+                        if x == 22 { p.move(to: q) } else { p.addLine(to: q) }
+                        x += 2
+                    }
                     ctx.stroke(p, with: .color(col), style: st)
                 }
             case .velocity:
