@@ -17,11 +17,7 @@ private let sky = Color(red: 0.22, green: 0.714, blue: 1.0)      // #38B6FF
 struct HomeView: View {
     @EnvironmentObject var player: PlayerModel
     @State private var pick: PhotosPickerItem?
-    @EnvironmentObject var curve: SpeedCurve
-    @EnvironmentObject var timeline: Timeline
     @State private var editor = false
-    @State private var choosing = false
-    @State private var flowPage = false
     @State private var toast: String?
 
     var body: some View {
@@ -49,13 +45,6 @@ struct HomeView: View {
             if editor {
                 SpeedEditorView(onClose: closeEditor).transition(.move(edge: .bottom)).zIndex(1)
             }
-            if choosing {
-                WorkflowChoiceView(
-                    onRemap: { withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) { choosing = false; editor = true } },
-                    onFlow: { choosing = false; flowPage = true },
-                    onClose: { withAnimation(.easeOut(duration: 0.2)) { choosing = false } })
-                    .transition(.opacity).zIndex(3)
-            }
             if let t = toast {
                 Text(t).font(.system(size: 14, weight: .medium))
                     .padding(.horizontal, 18).padding(.vertical, 11)
@@ -63,15 +52,6 @@ struct HomeView: View {
                     .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, 36)
                     .transition(.move(edge: .bottom).combined(with: .opacity)).zIndex(2)
             }
-        }
-        .fullScreenCover(isPresented: $flowPage) {
-            NavigationStack {
-                FlowframesPage(workflow: true) { url in
-                    player.load(url); flowPage = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { withAnimation { editor = true } }
-                }
-            }
-            .environmentObject(curve).environmentObject(timeline).environmentObject(player).preferredColorScheme(.dark)
         }
         .onChange(of: pick) { item in
             Task { if let m = try? await item?.loadTransferable(type: Movie.self) { player.load(m.url); Haptic.thud() } }
@@ -127,8 +107,7 @@ struct HomeView: View {
     func open(_ t: Tool) {
         Haptic.tap()
         if t.live {
-            if player.hasVideo { withAnimation(.easeOut(duration: 0.2)) { choosing = true } }
-            else { withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) { editor = true } }
+            withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) { editor = true }
         } else {
             withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) { toast = "\(t.title.replacingOccurrences(of: "\n", with: " ")) is coming soon" }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { withAnimation(.easeOut(duration: 0.25)) { toast = nil } }
