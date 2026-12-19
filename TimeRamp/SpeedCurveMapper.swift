@@ -11,8 +11,11 @@ struct RemapSample {
 /// so time never jumps or drifts when speed ramps. Reverse pieces walk the same path backwards; freezes hold one position.
 final class SpeedCurveMapper {
     let sourceDuration: Double, sourceFPS: Double, outputFPS: Double
-    let outputDuration: Double
-    let outputFrameCount: Int
+    private(set) var outputDuration: Double = 0
+    private(set) var outputFrameCount: Int = 1
+    private(set) var tailHold = 0.0        // seconds at the end that no longer move the picture (after trimming)
+    private(set) var tailTrimmed = 0.0     // seconds cut off by Trim dead tail
+    private let arc: Double
 
     private struct Seg {
         let outStart: Double
@@ -27,8 +30,9 @@ final class SpeedCurveMapper {
     private let steps = 2048
 
     /// Call on the main thread: the curve and pieces are snapshotted here, so the mapper is safe on worker queues.
-    init(curve: SpeedCurve, timeline: Timeline, sourceDuration: Double, sourceFPS: Double, outputFPS: Double, speedScale: Double = 1) {
+    init(curve: SpeedCurve, timeline: Timeline, sourceDuration: Double, sourceFPS: Double, outputFPS: Double, speedScale: Double = 1, trimTail: Bool = false) {
         stretch = 1 / max(speedScale, 0.01)
+        arc = min(max(curve.arcBlend, 0), 1)
         self.sourceDuration = sourceDuration
         self.sourceFPS = sourceFPS
         self.outputFPS = outputFPS
@@ -63,7 +67,18 @@ final class SpeedCurveMapper {
         if built.isEmpty { built.append(Seg(outStart: 0, play: false, a: 0, b: 0, cum: [])) }
         segs = built
         outputDuration = t * stretch
-        outputFrameCount = max(1, Int((t * stretch * outputFPS).rounded(.down)))
+        // Dead tail: the end of a play piece where the picture moves less than one source frame in total.
+        if let last = built.last, last.play {
+            let end = sourceTime(atOutputTime: outputDuration), tol = 1 / sourceFPS, step = 1.0 / 120
+            var T = outputDuration
+            while T > 0, abs(sourceTime(atOutputTime: T) - end) <= tol { T -= step }
+            let tail = outputDuration - max(T, 0)
+            if trimTail, tail > 0.2 {
+                outputDuration = max(T, 0) + 0.15
+                tailTrimmed = tail - 0.15; tailHold = 0.15
+            } else { tailHold = tail }
+        }
+        outputFrameCount = max(1, Int((outputDuration * outputFPS).rounded(.down)))
     }
 
     func sourceTime(atOutputTime T: Double) -> Double {
@@ -77,7 +92,8 @@ final class SpeedCurveMapper {
         guard s.play else { return s.a * sourceDuration }
         let local = t - s.outStart
         if let e = s.ease {
-            let u = e.eval(s.dur > 0 ? local / s.dur : 1)
+            let x = s.dur > 0 ? min(local / s.dur, 1) : 1
+            let u = (1 - arc) * e.eval(x) + arc * x
             return min(max(s.a + (s.b - s.a) * u, 0), 1) * sourceDuration
         }
         var l = 0, h = steps
