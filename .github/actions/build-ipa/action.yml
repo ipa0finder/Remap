@@ -34,6 +34,8 @@ runs:
       run: brew install xcodegen && xcodegen generate
     - name: Build unsigned
       shell: bash
+      env:
+        INCREASED_MEMORY: ${{ github.event.inputs.increased_memory }}
       run: |
         set -o pipefail
         xcodebuild -project TimeRamp.xcodeproj -scheme TimeRamp -configuration Release \
@@ -56,6 +58,14 @@ runs:
             exit 1
           }
         mkdir Payload && cp -R build/Build/Products/Release-iphoneos/TimeRamp.app Payload/
+        if [ "$INCREASED_MEMORY" = "true" ]; then
+          brew install ldid > /dev/null 2>&1 || true
+          if command -v ldid > /dev/null; then
+            ldid -SEntitlements/TimeRamp.entitlements Payload/TimeRamp.app/TimeRamp && echo "Signed with the increased-memory-limit entitlement"
+          else
+            echo "::warning::ldid not available, entitlement skipped"
+          fi
+        fi
         zip -r TimeRamp.ipa Payload
     - uses: actions/upload-artifact@v4
       with:
