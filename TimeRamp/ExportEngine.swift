@@ -10,6 +10,7 @@ struct ExportOptions: Equatable {
     enum Quality: String, CaseIterable { case max = "Max", balanced = "Balanced", fast = "Fast" }
     var mode: Mode = .rife
     var quality: Quality = .balanced     // v4: network runs at full / 1/2 / 1/4 size, final warp always full size
+    var holdSwaps = false                // hold a frame across very fast drawing swaps (off by default: it makes busy action step)
     var autoModel = false                // Flowframes: pick RIFE anime for clips drawn on 2s/3s, RIFE v4 otherwise
     var useGPU = false                   // only honored in the GPU build
     var outputFPS: Double = 0            // 0 = match source, > 0 = fixed fps, < 0 = multiple of the source fps (-2 = 2x)
@@ -567,7 +568,7 @@ final class ExportJob: ObservableObject {
         var blurNeeded = 0
         for n in n0..<n1 {
             let s = mapper.sample(n)
-            let p = analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts)
+            let p = analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts, holdSwaps: opts.holdSwaps)
             let st = abs(mapper.sample(n + 1).sourcePos - s.sourcePos)
             if opts.motionBlur && st > 0.02 { blurNeeded += 1 }
             if !p.needsInterpolation || (opts.aiOnlyWhenSlow && st >= 0.999) { countedPlan = nil; continue }
@@ -588,6 +589,9 @@ final class ExportJob: ObservableObject {
                                               AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel]])
         input.expectsMediaDataInRealTime = false
         input.transform = track.preferredTransform
+        // Strict constant frame rate: integer timestamps on a fixed track timescale, so no frame is rounded early or late.
+        let fpsTimescale = Int32(max(1, (outFPS * 1000).rounded()))
+        input.mediaTimeScale = fpsTimescale
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: w, kCVPixelBufferHeightKey as String: h])
@@ -684,7 +688,7 @@ final class ExportJob: ObservableObject {
             let s = mapper.sample(n)
             var decodeSeconds = 0.0, aiSeconds = 0.0
             flowSeconds = 0
-            var plan = analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts)
+            var plan = analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts, holdSwaps: opts.holdSwaps)
             if plan.held { guardFrames += 1 }
             peakMB = max(peakMB, footprintMB())
             // Source frames advanced per output frame (absolute: reverse counts too). About 1 or more means every output frame lands on a new source frame.
@@ -801,7 +805,7 @@ final class ExportJob: ObservableObject {
                 audio?.pump(upTo: Double(n) / outFPS + 1 + min(Date().timeIntervalSince(waitStart) * 2, 30))
                 Thread.sleep(forTimeInterval: 0.004)
             }
-            let pts = CMTime(seconds: Double(n - n0) / outFPS, preferredTimescale: 60000)
+            let pts = CMTime(value: Int64(n - n0) * 1000, timescale: fpsTimescale)    // exactly frameIndex / outFPS
             if !adaptor.append(outBuf, withPresentationTime: pts) { throw writer.error ?? ExportError(message: "Write failed") }
             audio?.pump(upTo: Double(n) / outFPS + 0.5)
 
