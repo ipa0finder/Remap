@@ -10,6 +10,7 @@ struct TwixtorPage: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var job = ExportJob()
     @State private var opts = ExportOptions.twixtor
+    @State private var autoShare = false
     @State private var graphMode = 0            // 0 = Bezier curve editor, 1 = speed graph
     @State private var selected: UUID?
     @State private var graphBusy = false
@@ -37,6 +38,7 @@ struct TwixtorPage: View {
                         if job.running || job.resultURL != nil || job.errorText != nil {
                             ExportRunView(job: job) { job.resultURL = nil }
                         } else {
+                            JustExportButton(job: job, opts: opts, armed: $autoShare)
                             LivePreviewView(url: player.url, curve: curve, timeline: timeline, options: opts, center: centerBinding)
                             timeMapSection
                             synthSection
@@ -51,6 +53,7 @@ struct TwixtorPage: View {
             }
         }
         .foregroundColor(.white)
+        .modifier(AutoShare(job: job, armed: $autoShare))
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
     }
@@ -128,7 +131,7 @@ struct TwixtorPage: View {
     private var synthSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             exportLabel("Frame synthesis")
-            SegmentedChips(options: ExportOptions.Mode.allCases.map { ($0.rawValue, $0) }, selection: $opts.mode)
+            SegmentedChips(options: [ExportOptions.Mode.flow, ExportOptions.Mode.blend].map { ($0.rawValue, $0) }, selection: $opts.mode)
             if opts.mode == .flow {
                 sliderRow("Vector smoothing", $opts.flowSmooth, "Pulls noisy flow onto the camera move so lines stay rigid.")
                 sliderRow("Edge preservation", $opts.flowEdge, "Mismatched pixels fall back to the nearer frame sooner: sharper edges, less ghosting.")
