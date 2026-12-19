@@ -10,6 +10,7 @@ struct ExportOptions: Equatable {
     enum Quality: String, CaseIterable { case max = "Max", balanced = "Balanced", fast = "Fast" }
     var mode: Mode = .rife
     var quality: Quality = .balanced     // v4: network runs at full / 1/2 / 1/4 size, final warp always full size
+    var autoModel = false                // Flowframes: pick RIFE anime for clips drawn on 2s/3s, RIFE v4 otherwise
     var useGPU = false                   // only honored in the GPU build
     var outputFPS: Double = 0            // 0 = match source, > 0 = fixed fps, < 0 = multiple of the source fps (-2 = 2x)
     var sceneCuts = true
@@ -467,6 +468,7 @@ final class ExportJob: ObservableObject {
     }
 
     private func run(url: URL, curve: SpeedCurve, timeline: Timeline, opts: ExportOptions) throws -> URL {
+        var opts = opts
         let asset = AVURLAsset(url: url)
         guard let track = asset.tracks(withMediaType: .video).first else { throw ExportError(message: "No video track") }
         let duration = asset.duration.seconds
@@ -520,6 +522,7 @@ final class ExportJob: ObservableObject {
         // Anime is drawn on 2s/3s: each drawing is held for 2-3 source frames. Interpolating every source interval on its own then moves
         // only during every other interval, which looks like stutter. When many frames are held, interpolate drawing to drawing instead.
         let heldRatio = analysis.heldFrameRatio
+        if opts.autoModel { opts.mode = heldRatio > 0.2 ? .anime : .rife }
         let useDedupe = opts.dedupe || (opts.autoDedupe && heldRatio > 0.2)
         // What the time map really does, so a curve that has no effect shows up in the export summary.
         var minSpeed = Double.infinity, maxSpeed = 0.0
