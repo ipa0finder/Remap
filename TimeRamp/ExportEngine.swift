@@ -169,16 +169,24 @@ private final class RandomAccessFrames: FrameSource {
     private let pool: CVPixelBufferPool?
     private var chunks: [Int: [Int: CVPixelBuffer]] = [:]
     private var lru: [Int] = []
+    private let lruCap: Int
+    private var seen = Set<Int>()
+    private(set) var decoded = 0, redecoded = 0
+    let ringFrames: Int, cacheBytes: Int
     private var reader: AVAssetReader?
     private var output: AVAssetReaderTrackOutput?
     private var nextChunk = -1
     private var pending: (idx: Int, buf: CVPixelBuffer)?
 
-    init(asset: AVAsset, track: AVAssetTrack, fps: Double, total: Int, width: Int, height: Int) {
+    init(asset: AVAsset, track: AVAssetTrack, fps: Double, total: Int, width: Int, height: Int, budget: Int) {
         self.asset = asset; self.track = track; self.fps = fps; self.total = total
         t0 = track.timeRange.start.seconds
         pool = makePool(width, height)
-        chunk = min(16, max(3, Int(120_000_000 / (3 * max(width * height * 4, 1)))))
+        // Frame cache sized from the memory budget: a ring of chunks, as many as fit (the whole clip when it fits).
+        let fb = max(width * height * 4, 1), maxFrames = max(budget / fb, 9)
+        let ch = min(32, max(3, maxFrames / 6))
+        chunk = ch; lruCap = max(3, maxFrames / ch)
+        ringFrames = ch * max(3, maxFrames / ch); cacheBytes = ringFrames * fb
     }
 
     func frames(_ wanted: [Int]) -> [Int: CVPixelBuffer] {
@@ -208,7 +216,8 @@ private final class RandomAccessFrames: FrameSource {
         chunks[c] = dict
         lru.removeAll { $0 == c }
         lru.append(c)
-        while lru.count > 3 { chunks[lru.removeFirst()] = nil }
+        // Drop the oldest chunks past the ring size, or early when the system is running low on memory.
+        while lru.count > lruCap || (lru.count > 3 && os_proc_available_memory() < 350_000_000) { chunks[lru.removeFirst()] = nil }
     }
 
     private func restart(at c: Int) {
@@ -234,7 +243,7 @@ private final class RandomAccessFrames: FrameSource {
             guard idx >= first && idx <= last else { return }
             var copy: CVPixelBuffer?
             CVPixelBufferPoolCreatePixelBuffer(nil, pool, &copy)
-            if let copy = copy { copyPixels(pb, copy); dict[idx] = copy }
+            if let copy = copy { copyPixels(pb, copy); dict[idx] = copy; decoded += 1; if !seen.insert(idx).inserted { redecoded += 1 } }
         }
         if let p = pending {
             pending = nil
@@ -590,7 +599,7 @@ final class ExportJob: ObservableObject {
         // Forward-only plain edits decode in one pass; reverse, freeze and motion blur need any-order access.
         let frames: FrameSource
         if !timeline.isTrivial || opts.previewCenter != nil {
-            frames = RandomAccessFrames(asset: asset, track: track, fps: srcFPS, total: analysis.frameCount, width: w, height: h)
+            frames = RandomAccessFrames(asset: asset, track: track, fps: srcFPS, total: analysis.frameCount, width: w, height: h, budget: min(Int(Double(os_proc_available_memory()) * 0.7), 1_600_000_000))
         } else {
             frames = try SequentialFrames(asset: asset, track: track)
         }
@@ -643,6 +652,7 @@ final class ExportJob: ObservableObject {
         var flowSeconds = 0.0
         var guardFrames = 0
         var peakMB = 0
+        let ramGrantedMB = os_proc_available_memory() / 1_048_576
         var occlSum = 0.0, occFrames = 0
         func timed<T>(_ work: () -> T) -> T { let t0 = Date(); defer { flowSeconds += Date().timeIntervalSince(t0) }; return work() }
         func loadPairFlows(_ ia: Int, _ fa: CVPixelBuffer, _ ib: Int, _ fb: CVPixelBuffer) {
@@ -829,7 +839,8 @@ final class ExportJob: ObservableObject {
         if synthDone > 0 { summaryText += String(format: " · %.2f s per synthesized frame, %@", synthSeconds / Double(synthDone), opts.useGPU && RIFEInterpolator.gpuAvailable() ? "GPU" : "CPU") }
         summaryText += String(format: " · tail hold %.2fs%@ · curve arc %d%%", mapper.tailHold, mapper.tailTrimmed > 0 ? String(format: " (trimmed %.2fs)", mapper.tailTrimmed) : "", Int(curve.arcBlend * 100))
         summaryText += " · \(opts.mode) \(opts.useGPU && RIFEInterpolator.gpuAvailable() ? (opts.mode == .anime ? "GPU fp16" : "GPU fp32") : "CPU fp32") · work 1/\(rife?.flowDivisor ?? 1) · guards flash+swap \(opts.sceneCuts ? "on" : "off")"
-        summaryText += " · cuts \(analysis.isCut.filter { $0 }.count), fast swaps \(analysis.isSwap.filter { $0 }.count) · peak RAM \(peakMB) MB · occlusion \(occFrames > 0 ? String(format: "%.1f%%", occlSum / Double(occFrames) * 100) : "n/a")"
+        let ramInfo: String = { if let ra = frames as? RandomAccessFrames { return " · RAM granted \(ramGrantedMB) MB, frame cache \(ra.ringFrames) frames / \(ra.cacheBytes / 1_048_576) MB, decoded \(ra.decoded), re-decoded \(ra.redecoded)" }; return " · RAM granted \(ramGrantedMB) MB, streaming decode" }()
+        summaryText += " · cuts \(analysis.isCut.filter { $0 }.count), fast swaps \(analysis.isSwap.filter { $0 }.count)\(ramInfo) · peak RAM \(peakMB) MB · occlusion \(occFrames > 0 ? String(format: "%.1f%%", occlSum / Double(occFrames) * 100) : "n/a")"
         summaryText += note
         DispatchQueue.main.async { self.summary = summaryText }
         return outURL
