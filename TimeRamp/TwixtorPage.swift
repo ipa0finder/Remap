@@ -55,8 +55,8 @@ struct TwixtorPage: View {
         .foregroundColor(.white)
         .modifier(AutoShare(job: job, armed: $autoShare))
         .onChange(of: opts.mode) { m in
-            opts.autoModel = (m == .rife)                 // anime or v4, chosen from the clip
-            if m == .rife { opts.aiOnlyWhenSlow = true; opts.useGPU = RIFEInterpolator.gpuAvailable() }
+            opts.autoModel = false
+            if m == .rife || m == .anime { opts.aiOnlyWhenSlow = true; opts.useGPU = RIFEInterpolator.gpuAvailable() }
         }
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
@@ -135,8 +135,8 @@ struct TwixtorPage: View {
     private var synthSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             exportLabel("Interpolation mode")
-            SegmentedChips(options: [("Optical flow", ExportOptions.Mode.flow), ("AI (RIFE)", ExportOptions.Mode.rife), ("Frame blend", ExportOptions.Mode.blend)], selection: $opts.mode)
-            Text(opts.mode == .rife ? "AI runs only on the slow-motion parts of your ramp. Fast parts keep the clean source frames." : "Fast optical flow on the CPU and Vision. No neural network.")
+            SegmentedChips(options: [("Optical flow", ExportOptions.Mode.flow), ("AI (RIFE)", ExportOptions.Mode.anime), ("Frame blend", ExportOptions.Mode.blend)], selection: Binding(get: { opts.mode == .rife ? .anime : opts.mode }, set: { opts.mode = $0 }))
+            Text(opts.mode == .rife || opts.mode == .anime ? "AI runs only on the slow-motion parts of your ramp. Fast parts keep the clean source frames." : "Fast optical flow on the CPU and Vision. No neural network.")
                 .font(.system(size: 12)).foregroundColor(Color.white.opacity(0.55))
             if opts.mode == .flow {
                 sliderRow("Vector smoothing", $opts.flowSmooth, "Pulls noisy flow onto the camera move so lines stay rigid.")
@@ -144,9 +144,14 @@ struct TwixtorPage: View {
             }
             ExportToggle(title: "Lock camera pans", isOn: $opts.panLock, sub: "Whole-frame pans are shifted as one rigid layer.")
             ExportToggle(title: "Scene-cut protection", isOn: $opts.sceneCuts, sub: "Never warp or blur across a hard cut.")
+            ExportToggle(title: "Hold fast drawing swaps", isOn: $opts.holdSwaps, sub: "Holds a frame when drawings change very fast. Can make busy action step: leave off for smooth motion.")
             ExportToggle(title: "Skip synthesis when speeding up", isOn: $opts.aiOnlyWhenSlow, sub: "Fast parts use the nearest source frame.")
             exportLabel("Output frame rate")
             SegmentedChips(options: [("Source", 0.0), ("2×", -2.0), ("4×", -4.0), ("30", 30.0), ("60", 60.0), ("120", 120.0)], selection: $opts.outputFPS)
+            if opts.mode == .rife || opts.mode == .anime {
+                exportLabel("AI model")
+                SegmentedChips(options: [("RIFE anime", ExportOptions.Mode.anime), ("RIFE v4", ExportOptions.Mode.rife)], selection: $opts.mode)
+            }
             exportLabel("Quality")
             SegmentedChips(options: ExportOptions.Quality.allCases.map { ($0.rawValue, $0) }, selection: $opts.quality)
             Text(exportQualityNote(opts.quality)).font(.system(size: 11)).opacity(0.5)
