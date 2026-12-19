@@ -17,6 +17,8 @@ final class SpeedCurve: ObservableObject {
     static let shared = SpeedCurve()
 
     @Published var keys: [Keyframe] = SpeedCurve.flat()
+    /// 0...1: blends every Bezier ramp toward steady motion so it keeps travelling instead of creeping into a dead tail.
+    @Published var arcBlend = 0.0
     /// Lock duration: while on, edits redistribute the other keys' speeds so the clip's output length stays what it was.
     @Published var lockDuration = false { didSet { lockTarget = nil } }
     private var lockTarget: Double?
