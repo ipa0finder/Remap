@@ -12,6 +12,10 @@ on:
         description: "Optional: force the first attempt onto one label (macos-15, macos-26, macos-15-intel, macos-26-intel). Leave empty for the automatic order."
         required: false
         default: ""
+      increased_memory:
+        description: "Sign the app with the increased-memory-limit entitlement (needs a sideload tool / account that allows it; leave off otherwise or the install can fail)."
+        required: false
+        default: "false"
 jobs:
   attempt1:
     runs-on: ${{ inputs.runner || 'macos-15' }}
