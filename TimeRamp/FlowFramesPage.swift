@@ -135,6 +135,7 @@ struct FlowframesPage: View {
     private var outputSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             exportLabel("Output")
+            TailControls(curve: curve, opts: $opts)
             ExportToggle(title: "Include audio", isOn: $opts.includeAudio, sub: "Follows your project's edit and the slow-mo factor.")
         }
     }
