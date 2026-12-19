@@ -28,7 +28,20 @@ struct FlowframesPage: View {
     @StateObject private var job = ExportJob()
     @EnvironmentObject var curve: SpeedCurve
     @EnvironmentObject var timeline: Timeline
-    @State private var opts = ExportOptions.flowframes
+    @State private var opts: ExportOptions
+    @State private var autoShare = false
+    @State private var shareURL: URL?
+    /// Flowframe & Twixtor workflow: no AI model selector (anime model), plus a "Just Export" button.
+    var workflow = false
+    var onOpenInEditor: ((URL) -> Void)?
+
+    init(workflow: Bool = false, onOpenInEditor: ((URL) -> Void)? = nil) {
+        self.workflow = workflow
+        self.onOpenInEditor = onOpenInEditor
+        var o = ExportOptions.flowframes
+        if workflow { o.mode = .anime }
+        _opts = State(initialValue: o)
+    }
 
     var body: some View {
         ZStack {
@@ -39,6 +52,12 @@ struct FlowframesPage: View {
                     VStack(alignment: .leading, spacing: 10) {
                         if job.running || job.resultURL != nil || job.errorText != nil {
                             ExportRunView(job: job) { job.resultURL = nil }
+                            if workflow, let url = job.resultURL {
+                                Button { Haptic.tap(); onOpenInEditor?(url) } label: {
+                                    Text("Open in Time Remap").font(.system(size: 15, weight: .semibold)).frame(maxWidth: .infinity).padding(.vertical, 12)
+                                        .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                }.buttonStyle(PressStyle())
+                            }
                         } else {
                             previewSection
                             timeMapReadout
@@ -58,6 +77,12 @@ struct FlowframesPage: View {
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .onAppear { player.pause() }
+        .onChange(of: job.resultURL) { url in
+            if autoShare, let url { shareURL = url; autoShare = false }
+        }
+        .sheet(isPresented: Binding(get: { shareURL != nil }, set: { if !$0 { shareURL = nil } })) {
+            if let url = shareURL { ShareSheet(items: [url]) }
+        }
     }
 
     private var topBar: some View {
@@ -65,7 +90,7 @@ struct FlowframesPage: View {
             Button { Haptic.tap(); job.cancel(); dismiss() } label: {
                 Image(systemName: "arrow.left").font(.system(size: 17, weight: .semibold)).frame(width: 40, height: 34)
             }.buttonStyle(PressStyle())
-            Text("Flowframes").font(.system(size: 17, weight: .bold))
+            Text(workflow ? "Flowframe & Twixtor" : "Flowframes").font(.system(size: 17, weight: .bold))
             Spacer()
             Text("AI interpolation").font(.system(size: 11, weight: .semibold)).opacity(0.7).padding(.trailing, 8)
         }
@@ -101,8 +126,10 @@ struct FlowframesPage: View {
 
     private var modelSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            exportLabel("AI model")
-            SegmentedChips(options: [("RIFE v4 (general)", ExportOptions.Mode.rife), ("RIFE anime", ExportOptions.Mode.anime)], selection: $opts.mode)
+            if !workflow {
+                exportLabel("AI model")
+                SegmentedChips(options: [("RIFE v4 (general)", ExportOptions.Mode.rife), ("RIFE anime", ExportOptions.Mode.anime)], selection: $opts.mode)
+            }
             exportLabel("Quality")
             SegmentedChips(options: ExportOptions.Quality.allCases.map { ($0.rawValue, $0) }, selection: $opts.quality)
             Text(exportQualityNote(opts.quality)).font(.system(size: 11)).opacity(0.5)
@@ -141,18 +168,27 @@ struct FlowframesPage: View {
     }
 
     private var exportButton: some View {
+        VStack(spacing: 8) {
+            if workflow { startButton("Just Export", auto: true, primary: true) }
+            startButton(workflow ? "Export" : "Export with Flowframes", auto: false, primary: !workflow)
+        }
+        .padding(.top, 4)
+    }
+
+    /// auto: start at once with the current settings and open the share sheet when it finishes.
+    private func startButton(_ title: String, auto: Bool, primary: Bool) -> some View {
         Button {
             guard let url = player.url else { return }
             Haptic.thud()
+            autoShare = auto
             job.start(url: url, curve: curve, timeline: timeline, options: opts)
         } label: {
-            Text("Export with Flowframes").font(.system(size: 16, weight: .bold)).foregroundColor(.white)
+            Text(title).font(.system(size: 16, weight: .bold)).foregroundColor(.white)
                 .frame(maxWidth: .infinity).padding(.vertical, 13)
-                .background(player.hasVideo ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.white.opacity(0.09)),
+                .background(primary && player.hasVideo ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.white.opacity(0.09)),
                             in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(PressStyle())
         .disabled(!player.hasVideo)
-        .padding(.top, 4)
     }
 }
