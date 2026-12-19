@@ -54,6 +54,10 @@ struct TwixtorPage: View {
         }
         .foregroundColor(.white)
         .modifier(AutoShare(job: job, armed: $autoShare))
+        .onChange(of: opts.mode) { m in
+            opts.autoModel = (m == .rife)                 // anime or v4, chosen from the clip
+            if m == .rife { opts.aiOnlyWhenSlow = true; opts.useGPU = RIFEInterpolator.gpuAvailable() }
+        }
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
     }
@@ -130,8 +134,10 @@ struct TwixtorPage: View {
 
     private var synthSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            exportLabel("Frame synthesis")
-            SegmentedChips(options: [ExportOptions.Mode.flow, ExportOptions.Mode.blend].map { ($0.rawValue, $0) }, selection: $opts.mode)
+            exportLabel("Interpolation mode")
+            SegmentedChips(options: [("Optical flow", ExportOptions.Mode.flow), ("AI (RIFE)", ExportOptions.Mode.rife), ("Frame blend", ExportOptions.Mode.blend)], selection: $opts.mode)
+            Text(opts.mode == .rife ? "AI runs only on the slow-motion parts of your ramp. Fast parts keep the clean source frames." : "Fast optical flow on the CPU and Vision. No neural network.")
+                .font(.system(size: 12)).foregroundColor(Color.white.opacity(0.55))
             if opts.mode == .flow {
                 sliderRow("Vector smoothing", $opts.flowSmooth, "Pulls noisy flow onto the camera move so lines stay rigid.")
                 sliderRow("Edge preservation", $opts.flowEdge, "Mismatched pixels fall back to the nearer frame sooner: sharper edges, less ghosting.")
