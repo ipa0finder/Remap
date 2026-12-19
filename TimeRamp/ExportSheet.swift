@@ -123,6 +123,25 @@ struct ExportRunView: View {
     }
 }
 
+/// Tail and arc controls shared by both export pages.
+struct TailControls: View {
+    @ObservedObject var curve: SpeedCurve
+    @Binding var opts: ExportOptions
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ExportToggle(title: "Trim dead tail", isOn: $opts.trimTail, sub: "Cuts an end that no longer moves the picture. Freezes you added are kept.")
+            HStack {
+                Text("Even out curve").font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Text("\(Int(curve.arcBlend * 100))%").font(.system(size: 13, weight: .semibold)).foregroundColor(Color.white.opacity(0.6))
+            }
+            Slider(value: $curve.arcBlend, in: 0...0.8).tint(Theme.cyan)
+            Text("Blends the ramp toward steady motion so a fast snap keeps travelling into the impact instead of creeping.")
+                .font(.system(size: 12)).foregroundColor(Color.white.opacity(0.55))
+        }
+    }
+}
+
 struct SegmentedChips<T: Hashable>: View {
     let options: [(String, T)]
     @Binding var selection: T
