@@ -36,6 +36,16 @@ struct ExportOptions: Equatable {
 }
 
 /// Remembers what the export is doing: shows it on screen when nothing moves, and keeps it if iOS kills the app.
+/// Resident memory footprint of this app in MB (the number iOS uses for memory kills).
+private func footprintMB() -> Int {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+    let kr = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
+    }
+    return kr == KERN_SUCCESS ? Int(info.phys_footprint / 1_048_576) : 0
+}
+
 private final class ExportWatch {
     static let key = "lastExportStage"
     static var last = ""
@@ -632,6 +642,7 @@ final class ExportJob: ObservableObject {
         // Flow A->B and B->A for one source pair, computed once on small copies and reused for every output frame in the pair.
         var flowSeconds = 0.0
         var guardFrames = 0
+        var peakMB = 0
         func timed<T>(_ work: () -> T) -> T { let t0 = Date(); defer { flowSeconds += Date().timeIntervalSince(t0) }; return work() }
         func loadPairFlows(_ ia: Int, _ fa: CVPixelBuffer, _ ib: Int, _ fb: CVPixelBuffer) {
             let key = (Int64(ia) << 32) | Int64(ib)
@@ -661,6 +672,7 @@ final class ExportJob: ObservableObject {
             flowSeconds = 0
             var plan = analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts)
             if plan.held { guardFrames += 1 }
+            peakMB = max(peakMB, footprintMB())
             // Source frames advanced per output frame (absolute: reverse counts too). About 1 or more means every output frame lands on a new source frame.
             let signedStep = mapper.sample(n + 1).sourcePos - s.sourcePos
             let step = abs(signedStep)
@@ -813,6 +825,8 @@ final class ExportJob: ObservableObject {
         if rifeFailed { summaryText += " · AI failed: \(rifeError)" }
         if synthDone > 0 { summaryText += String(format: " · %.2f s per synthesized frame, %@", synthSeconds / Double(synthDone), opts.useGPU && RIFEInterpolator.gpuAvailable() ? "GPU" : "CPU") }
         summaryText += String(format: " · tail hold %.2fs%@ · curve arc %d%%", mapper.tailHold, mapper.tailTrimmed > 0 ? String(format: " (trimmed %.2fs)", mapper.tailTrimmed) : "", Int(curve.arcBlend * 100))
+        summaryText += " · \(opts.mode) \(opts.useGPU && RIFEInterpolator.gpuAvailable() ? (opts.mode == .anime ? "GPU fp16" : "GPU fp32") : "CPU fp32") · work 1/\(rife?.flowDivisor ?? 1) · guards flash+swap \(opts.sceneCuts ? "on" : "off")"
+        summaryText += " · cuts \(analysis.isCut.filter { $0 }.count), fast swaps \(analysis.isSwap.filter { $0 }.count) · peak RAM \(peakMB) MB"
         summaryText += note
         DispatchQueue.main.async { self.summary = summaryText }
         return outURL
