@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Export hub. Flowframes and Twixtor are two separate tools: each opens its own page with its own settings, its own live preview and
 /// its own Export button. Both render the project's edit.
@@ -166,5 +167,48 @@ struct SegmentedChips<T: Hashable>: View {
                 .buttonStyle(PressStyle())
             }
         }
+    }
+}
+
+/// System share sheet, opened automatically after "Just Export".
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: items, applicationActivities: nil) }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+
+/// Opens the share sheet when an export that was started with "Just Export" finishes.
+struct AutoShare: ViewModifier {
+    @ObservedObject var job: ExportJob
+    @Binding var armed: Bool
+    @State private var url: URL?
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: job.resultURL) { u in if armed, let u { url = u; armed = false } }
+            .sheet(isPresented: Binding(get: { url != nil }, set: { if !$0 { url = nil } })) {
+                if let u = url { ShareSheet(items: [u]) }
+            }
+    }
+}
+
+/// Starts the export at once with the page's current settings.
+struct JustExportButton: View {
+    @ObservedObject var job: ExportJob
+    @EnvironmentObject var player: PlayerModel
+    @EnvironmentObject var curve: SpeedCurve
+    @EnvironmentObject var timeline: Timeline
+    let opts: ExportOptions
+    @Binding var armed: Bool
+    var body: some View {
+        Button {
+            guard let url = player.url else { return }
+            Haptic.thud(); armed = true
+            job.start(url: url, curve: curve, timeline: timeline, options: opts)
+        } label: {
+            Text("Just Export").font(.system(size: 16, weight: .bold)).foregroundColor(.white)
+                .frame(maxWidth: .infinity).padding(.vertical, 13)
+                .background(player.hasVideo ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.white.opacity(0.09)), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(PressStyle()).disabled(!player.hasVideo)
     }
 }
