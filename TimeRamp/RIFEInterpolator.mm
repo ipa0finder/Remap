@@ -37,6 +37,7 @@ static NSError *RIFEErr(NSString *msg) {
 namespace {
 // rife.Warp: bilinear backward warp, border clamp. bottom0 = image/feature (c,h,w), bottom1 = flow (>=2 ch, same w,h).
 #include <sys/sysctl.h>
+#include <cmath>
 
 class RifeWarp : public ncnn::Layer {
 public:
@@ -358,6 +359,16 @@ NSString *LoadNet(ncnn::Net& net, NSString *root, NSString *marker, NSString *la
     return nil;
 }
 
+// Sampled check for NaN / Inf (half-precision overflow on very bright frames shows up this way).
+static bool AllFinite(const ncnn::Mat& m) {
+    const int n = m.w * m.h;
+    for (int q = 0; q < m.c; q++) {
+        const float* p = m.channel(q);
+        for (int i = 0; i < n; i += 61) if (!std::isfinite(p[i])) return false;
+    }
+    return true;
+}
+
 BOOL WriteOutput(const ncnn::Mat& res, int w, int h, int wp, int hp, CVPixelBufferRef output) {
     ncnn::Mat crop;
     ncnn::copy_cut_border(res, crop, 0, hp - h, 0, wp - w);
@@ -373,6 +384,70 @@ BOOL WriteOutput(const ncnn::Mat& res, int w, int h, int wp, int hp, CVPixelBuff
 // Flow is 2-channel, symmetric: img0 is warped by +flow, img1 by -flow (as in the fusionnet graph).
 static double gStage[3];   // seconds spent in flownet / contextnet / fusionnet since the last reset (profiling)
 static inline double Now() { return CFAbsoluteTimeGetCurrent(); }
+
+#if NCNN_VULKAN
+static ncnn::VkAllocator *gBlobAlloc = nullptr, *gStageAlloc = nullptr;   // persistent pools, kept for the whole run
+static ncnn::Layer* gNeg = nullptr;                                       // GPU negate for the flow
+static bool gChained = false, gChainFailed = false;
+
+/// The three anime networks recorded into ONE Vulkan command buffer. Flow, context features and fusion stay on the GPU as VkMat;
+/// only the two input frames go up and the result comes down.
+static bool AnimeMidGPUImpl(ncnn::Net& flowNet, ncnn::Net& ctxNet, ncnn::Net& fusionNet, const ncnn::Mat& a, const ncnn::Mat& b, ncnn::Mat& out) {
+    const ncnn::VulkanDevice* vkdev = flowNet.vulkan_device();
+    if (gChainFailed || !vkdev || !flowNet.opt.use_vulkan_compute) return false;
+    if (!gBlobAlloc) { gBlobAlloc = vkdev->acquire_blob_allocator(); gStageAlloc = vkdev->acquire_staging_allocator(); }
+    ncnn::Option opt = flowNet.opt;
+    opt.blob_vkallocator = gBlobAlloc; opt.workspace_vkallocator = gBlobAlloc; opt.staging_vkallocator = gStageAlloc;
+    if (!gNeg) {
+        gNeg = ncnn::create_layer("UnaryOp");
+        ncnn::ParamDict pd; pd.set(0, 1);                       // 1 = negate
+        gNeg->vkdev = vkdev; gNeg->load_param(pd); gNeg->create_pipeline(opt);
+    }
+    auto setup = [&](ncnn::Extractor& ex) { ex.set_blob_vkallocator(gBlobAlloc); ex.set_workspace_vkallocator(gBlobAlloc); ex.set_staging_vkallocator(gStageAlloc); };
+    double t0 = Now();
+    ncnn::VkCompute cmd(vkdev);
+    ncnn::VkMat ga, gb, flow, nflow, gout, c0[4], c1[4];
+    cmd.record_upload(a, ga, opt); cmd.record_upload(b, gb, opt);
+    gStage[0] += Now() - t0; t0 = Now();
+    {
+        ncnn::Extractor ex = flowNet.create_extractor(); setup(ex);
+        ex.input("input0", ga); ex.input("input1", gb);
+        if (ex.extract("flow", flow, cmd) != 0) return false;
+    }
+    if (gNeg->forward(flow, nflow, cmd, opt) != 0) return false;
+    const char *names[4] = {"f1", "f2", "f3", "f4"};
+    for (int pass = 0; pass < 2; pass++) {
+        ncnn::Extractor ex = ctxNet.create_extractor(); setup(ex);
+        ex.input("input.1", pass == 0 ? ga : gb); ex.input("flow.1", pass == 0 ? nflow : flow);
+        for (int i = 0; i < 4; i++) if (ex.extract(names[i], pass == 0 ? c0[i] : c1[i], cmd) != 0) return false;
+    }
+    {
+        ncnn::Extractor ex = fusionNet.create_extractor(); setup(ex);
+        ex.input("img0", ga); ex.input("img1", gb); ex.input("flow", flow);
+        const char *in0[4] = {"3", "4", "5", "6"}, *in1[4] = {"7", "8", "9", "10"};
+        for (int i = 0; i < 4; i++) { ex.input(in0[i], c0[i]); ex.input(in1[i], c1[i]); }
+        if (ex.extract("output", gout, cmd) != 0) return false;
+    }
+    gStage[1] += Now() - t0; t0 = Now();
+    ncnn::Mat o;
+    cmd.record_download(gout, o, opt);
+    if (cmd.submit_and_wait() != 0) return false;
+    ncnn::Option cpu = opt; cpu.use_vulkan_compute = false; cpu.blob_vkallocator = nullptr; cpu.workspace_vkallocator = nullptr; cpu.staging_vkallocator = nullptr;
+    if (o.elembits() == 16) { ncnn::Mat o32; ncnn::cast_float16_to_float32(o, o32, cpu); o = o32; }
+    if (o.elempack != 1) { ncnn::Mat o1; ncnn::convert_packing(o, o1, 1, cpu); o = o1; }
+    out = o;
+    gStage[2] += Now() - t0;
+    gChained = true;
+    return true;
+}
+
+static bool AnimeMidGPU(ncnn::Net& f, ncnn::Net& c, ncnn::Net& u, const ncnn::Mat& a, const ncnn::Mat& b, ncnn::Mat& out) {
+    if (gChainFailed || !f.vulkan_device() || !f.opt.use_vulkan_compute) return false;
+    const bool ok = AnimeMidGPUImpl(f, c, u, a, b, out);
+    if (!ok) gChainFailed = true;                              // fall back to the copy-back path for the rest of the run
+    return ok;
+}
+#endif
 
 bool AnimeMid(ncnn::Net& flowNet, ncnn::Net& ctxNet, ncnn::Net& fusionNet,
               const ncnn::Mat& a, const ncnn::Mat& b, ncnn::Mat& out) {
@@ -422,7 +497,11 @@ bool AnimeGrid(ncnn::Net& f, ncnn::Net& c, ncnn::Net& u, const ncnn::Mat& A, con
     if (!AnimeGrid(f, c, u, A, B, mids, have, lo, K) || !AnimeGrid(f, c, u, A, B, mids, have, hi, K)) return false;
     const ncnn::Mat& x = lo == 0 ? A : mids[lo];
     const ncnn::Mat& y = hi == K ? B : mids[hi];
-    if (!AnimeMid(f, c, u, x, y, mids[k])) return false;
+    bool ok = false;
+#if NCNN_VULKAN
+    ok = AnimeMidGPU(f, c, u, x, y, mids[k]);
+#endif
+    if (!ok && !AnimeMid(f, c, u, x, y, mids[k])) return false;
     have[k] = 1;
     return true;
 }
@@ -599,7 +678,11 @@ bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, fl
             if (error) *error = RIFEErr(@"RIFE anime inference failed");
             return NO;
         }
-        self.lastTiming = [NSString stringWithFormat:@"anime nets: flow %.2fs · context %.2fs · fusion %.2fs · other %.2fs",
+        NSString *fmt = @"anime nets: flow %.2fs · context %.2fs · fusion %.2fs · other %.2fs";
+#if NCNN_VULKAN
+        if (gChained) fmt = @"anime nets (GPU resident): upload %.2fs · record %.2fs · run+download %.2fs · other %.2fs";
+#endif
+        self.lastTiming = [NSString stringWithFormat:fmt,
                            gStage[0], gStage[1], gStage[2], std::max(Now() - tStart - gStage[0] - gStage[1] - gStage[2], 0.0)];
         if (f > 1) {
             ncnn::Mat up(w, h, 3, (size_t)4u);
@@ -607,6 +690,7 @@ bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, fl
             res = up; paddedResult = false;
         }
     }
+    if (!AllFinite(res)) { if (error) *error = RIFEErr(@"RIFE produced non-finite pixels (half-precision overflow?)"); return NO; }
     return paddedResult ? WriteOutput(res, w, h, wp, hp, output) : WriteOutput(res, w, h, w, h, output);
 }
 @end
