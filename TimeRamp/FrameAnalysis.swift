@@ -74,7 +74,7 @@ final class FrameAnalysis {
         }
     }
 
-    func plan(position pos: Double, dedupe: Bool, sceneCuts: Bool, snap: Double = 0.03) -> FramePlan {
+    func plan(position pos: Double, dedupe: Bool, sceneCuts: Bool, holdSwaps: Bool = false, snap: Double = 0.03) -> FramePlan {
         let last = frameCount - 1
         guard last >= 0 else { return FramePlan(a: 0, b: 0, t: 0) }
         let p = min(max(pos, 0), Double(last))
@@ -86,7 +86,7 @@ final class FrameAnalysis {
             if b >= frameCount { return FramePlan(a: a, b: a, t: 0) }
             t = (p - Double(a)) / Double(b - a)
         }
-        if sceneCuts && (isCut[b] || isSwap[b]) { return FramePlan(a: a, b: a, t: 0, held: true) }
+        if sceneCuts && (isCut[b] || (holdSwaps && isSwap[b])) { return FramePlan(a: a, b: a, t: 0, held: true) }
         if t < snap { return FramePlan(a: a, b: a, t: 0) }
         if t > 1 - snap { return FramePlan(a: b, b: b, t: 0) }
         return FramePlan(a: a, b: b, t: Float(t))
