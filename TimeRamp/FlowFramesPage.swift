@@ -30,10 +30,10 @@ struct FlowframesPage: View {
     @EnvironmentObject var timeline: Timeline
     @State private var opts: ExportOptions
     @State private var autoShare = false
-    /// The AI model is chosen automatically: RIFE anime for clips drawn on 2s/3s, RIFE v4 otherwise.
     init() {
         var o = ExportOptions.flowframes
-        o.autoModel = true
+        o.autoModel = false
+        o.mode = .anime
         o.useGPU = RIFEInterpolator.gpuAvailable()     // the GPU build runs the networks several times faster
         _opts = State(initialValue: o)
     }
@@ -111,6 +111,8 @@ struct FlowframesPage: View {
 
     private var modelSection: some View {
         VStack(alignment: .leading, spacing: 8) {
+            exportLabel("AI model")
+            SegmentedChips(options: [("RIFE anime", ExportOptions.Mode.anime), ("RIFE v4", ExportOptions.Mode.rife)], selection: $opts.mode)
             exportLabel("Quality")
             SegmentedChips(options: ExportOptions.Quality.allCases.map { ($0.rawValue, $0) }, selection: $opts.quality)
             Text(exportQualityNote(opts.quality)).font(.system(size: 11)).opacity(0.5)
@@ -122,6 +124,7 @@ struct FlowframesPage: View {
         VStack(alignment: .leading, spacing: 8) {
             exportLabel("Scene cuts")
             ExportToggle(title: "Scene-cut protection", isOn: $opts.sceneCuts, sub: "Hard cuts, flashes and whip-cuts hold a frame instead of morphing between unrelated shots.")
+            ExportToggle(title: "Hold fast drawing swaps", isOn: $opts.holdSwaps, sub: "Holds a frame when drawings change very fast. Can make busy action step: leave off for smooth motion.")
             if opts.sceneCuts {
                 HStack {
                     Text("Sensitivity").font(.system(size: 12)).opacity(0.6)
