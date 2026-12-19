@@ -122,7 +122,7 @@ final class PlayerModel: ObservableObject {
     /// playback can never keep following an old edit even if a change notification is missed.
     private func stamp() -> String {
         guard let c = curve, let t = timeline else { return "" }
-        return String(describing: t.pieces) + "|" + String(describing: c.keys)
+        return String(describing: t.pieces) + "|" + String(describing: c.keys) + "|\(c.arcBlend)"
     }
 
     private func currentMapper() -> SpeedCurveMapper? {
