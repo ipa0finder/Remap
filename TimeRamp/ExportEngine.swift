@@ -502,7 +502,9 @@ final class ExportJob: ObservableObject {
         guard analysis.frameCount > 1 else { throw ExportError(message: "Video has too few frames") }
 
         let srcFPS = Double(analysis.frameCount) / duration
-        let outFPS = opts.outputFPS > 0 ? opts.outputFPS : (opts.outputFPS < 0 ? srcFPS * -opts.outputFPS : srcFPS)
+        let rawFPS = opts.outputFPS > 0 ? opts.outputFPS : (opts.outputFPS < 0 ? srcFPS * -opts.outputFPS : srcFPS)
+        // Phone clips often report an odd average rate (29.56 fps); a 2x of that is 59.1 fps. Snap to the nearby standard rate.
+        let outFPS = [24.0, 25, 30, 48, 50, 60, 90, 120].first { abs($0 - rawFPS) / $0 < 0.02 } ?? rawFPS
         let mapper = SpeedCurveMapper(curve: curve, timeline: timeline, sourceDuration: duration, sourceFPS: srcFPS, outputFPS: outFPS, speedScale: opts.speedScale, trimTail: opts.trimTail)
         let total = mapper.outputFrameCount
         // Live preview window: the output frames around the playhead, picked with the same time map the export uses.
@@ -555,6 +557,8 @@ final class ExportJob: ObservableObject {
                 let balancedDiv = mp > 1.2 ? 2 : 1
                 let fastDiv = mp > 3.0 ? 4 : (mp > 0.5 ? 2 : 1)
                 rife?.flowDivisor = opts.quality == .max ? 1 : (opts.quality == .balanced ? balancedDiv : fastDiv)
+                // Anime line art: on the GPU the networks keep full size on Balanced, so ink lines are not rescaled and softened.
+                if opts.mode == .anime, opts.useGPU, RIFEInterpolator.gpuAvailable(), opts.quality == .balanced { rife?.flowDivisor = 1 }
                 // Anime model: every grid frame is one network run. 3 levels = up to 7 runs per pair, so only Max pays for it.
                 rife?.animeDepth = opts.quality == .max ? 3 : 2
             } catch {
@@ -848,6 +852,7 @@ final class ExportJob: ObservableObject {
         summaryText += " · \(opts.mode) \(opts.useGPU && RIFEInterpolator.gpuAvailable() ? (opts.mode == .anime ? "GPU fp16" : "GPU fp32") : "CPU fp32") · work 1/\(rife?.flowDivisor ?? 1) · guards flash+swap \(opts.sceneCuts ? "on" : "off")"
         let ramInfo: String = { if let ra = frames as? RandomAccessFrames { return " · RAM granted \(ramGrantedMB) MB, frame cache \(ra.ringFrames) frames / \(ra.cacheBytes / 1_048_576) MB, decoded \(ra.decoded), re-decoded \(ra.redecoded)" }; return " · RAM granted \(ramGrantedMB) MB, streaming decode" }()
         summaryText += " · cuts \(analysis.isCut.filter { $0 }.count), fast swaps \(analysis.isSwap.filter { $0 }.count)\(ramInfo) · peak RAM \(peakMB) MB · occlusion \(occFrames > 0 ? String(format: "%.1f%%", occlSum / Double(occFrames) * 100) : "n/a")"
+        if mapper.headTrimmed > 0 { summaryText += String(format: " · start freeze trimmed %.2fs", mapper.headTrimmed) }
         summaryText += note
         DispatchQueue.main.async { self.summary = summaryText }
         return outURL
