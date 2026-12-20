@@ -130,7 +130,7 @@ struct TailControls: View {
     @Binding var opts: ExportOptions
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ExportToggle(title: "Trim dead tail", isOn: $opts.trimTail, sub: "Cuts an end that no longer moves the picture. Freezes you added are kept.")
+            ExportToggle(title: "Trim start/end freezes", isOn: $opts.trimTail, sub: "Cuts a start or end where the picture stops moving. Freezes you added are kept.")
             HStack {
                 Text("Even out curve").font(.system(size: 15, weight: .semibold))
                 Spacer()
