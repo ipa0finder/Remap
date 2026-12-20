@@ -130,7 +130,15 @@ struct TailControls: View {
     @Binding var opts: ExportOptions
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ExportToggle(title: "Trim start/end freezes", isOn: $opts.trimTail, sub: "Cuts a start or end where the picture stops moving. Freezes you added are kept.")
+            ExportToggle(title: "Cut long holds", isOn: $opts.trimTail, sub: "If one picture stays on screen too long, the rest of it is cut so the clip keeps moving. Freezes you added are kept.")
+            if opts.trimTail {
+                HStack {
+                    Text("Longest hold").font(.system(size: 15, weight: .semibold))
+                    Spacer()
+                    Text(String(format: "%.2fs", opts.maxHold)).font(.system(size: 13, weight: .semibold)).foregroundColor(Color.white.opacity(0.6))
+                }
+                Slider(value: $opts.maxHold, in: 0.05...1.0).tint(Theme.cyan)
+            }
             HStack {
                 Text("Even out curve").font(.system(size: 15, weight: .semibold))
                 Spacer()
