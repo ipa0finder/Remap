@@ -15,6 +15,8 @@ final class SpeedCurveMapper {
     private(set) var outputFrameCount: Int = 1
     private(set) var tailHold = 0.0        // seconds at the end that no longer move the picture (after trimming)
     private(set) var tailTrimmed = 0.0     // seconds cut off by Trim dead tail
+    private(set) var headTrimmed = 0.0     // seconds of start freeze cut off
+    private var headOffset = 0.0
     private let arc: Double
 
     private struct Seg {
@@ -78,11 +80,18 @@ final class SpeedCurveMapper {
                 tailTrimmed = tail - 0.15; tailHold = 0.15
             } else { tailHold = tail }
         }
+        // Start freeze: the same, from the front. Keep 0.1 s so the clip does not start cold.
+        if trimTail, let first = built.first, first.play, outputDuration > 0.4 {
+            let start = sourceTime(atOutputTime: 0), tol = 1 / sourceFPS, step = 1.0 / 120
+            var T = 0.0
+            while T < outputDuration - 0.1, abs(sourceTime(atOutputTime: T) - start) <= tol { T += step }
+            if T > 0.2 { headOffset = T - 0.1; outputDuration -= headOffset; headTrimmed = headOffset }
+        }
         outputFrameCount = max(1, Int((outputDuration * outputFPS).rounded(.down)))
     }
 
     func sourceTime(atOutputTime T: Double) -> Double {
-        let t = min(max(T, 0), outputDuration) / stretch
+        let t = (min(max(T, 0), outputDuration) + headOffset) / stretch
         var lo = 0, hi = segs.count - 1
         while lo < hi {
             let mid = (lo + hi + 1) / 2
