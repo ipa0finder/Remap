@@ -34,6 +34,7 @@ struct ExportOptions: Equatable {
     var previewCenter: Double? = nil     // source position 0...1 to render around, nil = the whole clip
     var previewSeconds = 2.0
     var previewMaxSide = 0               // longest side in pixels, 0 = full size
+    var maxHold = 0.12                   // longest time one picture may stay on screen before the rest is cut (seconds)
     var trimTail = true                  // cut a creeping end that no longer moves the picture (explicit freezes are kept)
     var speedScale = 1.0                 // 0.5 = the whole edit plays twice as long; the project's curve and graph are not changed
 }
@@ -506,7 +507,7 @@ final class ExportJob: ObservableObject {
         let rawFPS = opts.outputFPS > 0 ? opts.outputFPS : (opts.outputFPS < 0 ? srcFPS * -opts.outputFPS : srcFPS)
         // Phone clips often report an odd average rate (29.56 fps); a 2x of that is 59.1 fps. Snap to the nearby standard rate.
         let outFPS = [24.0, 25, 30, 48, 50, 60, 90, 120, 240].first { abs($0 - rawFPS) / $0 < 0.02 } ?? rawFPS
-        let mapper = SpeedCurveMapper(curve: curve, timeline: timeline, sourceDuration: duration, sourceFPS: srcFPS, outputFPS: outFPS, speedScale: opts.speedScale, trimTail: opts.trimTail)
+        let mapper = SpeedCurveMapper(curve: curve, timeline: timeline, sourceDuration: duration, sourceFPS: srcFPS, outputFPS: outFPS, speedScale: opts.speedScale, trimTail: opts.trimTail, maxHold: opts.trimTail ? opts.maxHold : 0)
         let total = mapper.outputFrameCount
         // Live preview window: the output frames around the playhead, picked with the same time map the export uses.
         var n0 = 0, n1 = total
@@ -853,6 +854,7 @@ final class ExportJob: ObservableObject {
         summaryText += " · \(opts.mode) \(opts.useGPU && RIFEInterpolator.gpuAvailable() ? (opts.mode == .anime ? "GPU fp16" : "GPU fp32") : "CPU fp32") · work 1/\(rife?.flowDivisor ?? 1) · guards flash+swap \(opts.sceneCuts ? "on" : "off")"
         let ramInfo: String = { if let ra = frames as? RandomAccessFrames { return " · RAM granted \(ramGrantedMB) MB, frame cache \(ra.ringFrames) frames / \(ra.cacheBytes / 1_048_576) MB, decoded \(ra.decoded), re-decoded \(ra.redecoded)" }; return " · RAM granted \(ramGrantedMB) MB, streaming decode" }()
         summaryText += " · cuts \(analysis.isCut.filter { $0 }.count), fast swaps \(analysis.isSwap.filter { $0 }.count)\(ramInfo) · peak RAM \(peakMB) MB · occlusion \(occFrames > 0 ? String(format: "%.1f%%", occlSum / Double(occFrames) * 100) : "n/a")"
+        if mapper.holdsCut > 0 { summaryText += String(format: " · %d long holds cut (-%.2fs)", mapper.holdsCut, mapper.holdRemoved) }
         if mapper.headTrimmed > 0 { summaryText += String(format: " · start freeze trimmed %.2fs", mapper.headTrimmed) }
         summaryText += " · dead frames \(Int((heldRatio * 100).rounded()))% \(useDedupe ? "stripped before interpolation" : "kept")"
         summaryText += note
