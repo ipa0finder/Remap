@@ -33,6 +33,7 @@ struct FlowframesPage: View {
     init() {
         var o = ExportOptions.flowframes
         o.autoModel = false
+        o.precut = true
         o.mode = .anime
         o.useGPU = RIFEInterpolator.gpuAvailable()     // the GPU build runs the networks several times faster
         _opts = State(initialValue: o)
@@ -101,7 +102,7 @@ struct FlowframesPage: View {
     private var rateSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             exportLabel("Interpolation factor / target fps")
-            SegmentedChips(options: [("Source", 0.0), ("2×", -2.0), ("3×", -3.0), ("4×", -4.0), ("60", 60.0), ("120", 120.0)], selection: $opts.outputFPS)
+            SegmentedChips(options: [("Source", 0.0), ("2×", -2.0), ("3×", -3.0), ("4×", -4.0), ("60", 60.0), ("120", 120.0), ("240", 240.0)], selection: $opts.outputFPS)
             exportLabel("Uniform slow motion")
             SegmentedChips(options: [("1×", 1.0), ("½×", 0.5), ("¼×", 0.25), ("⅛×", 0.125)], selection: $opts.speedScale)
             Text("2×, 3× and 4× multiply the source frame rate. A slow-mo factor stretches your whole edit evenly (freezes too) without changing your curve or speed graph.")
@@ -137,6 +138,7 @@ struct FlowframesPage: View {
     private var heldSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             exportLabel("Held frames (anime on 2s / 3s)")
+            ExportToggle(title: "Precut: strip dead frames first", isOn: $opts.precut, sub: "Removes duplicate and non-moving frames before the AI runs, then paces the unique drawings evenly. Best for anime on 2s/3s, with 120 or 240 fps.")
             ExportToggle(title: "Auto-detect held frames", isOn: $opts.autoDedupe, sub: "De-duplicates by itself when the clip is drawn on 2s/3s. Removes the stutter, keeps every unique drawing.")
             ExportToggle(title: "De-duplicate frames", isOn: $opts.dedupe, sub: "Force it on even if no held frames are detected.")
             ExportToggle(title: "Lock camera pans", isOn: $opts.panLock, sub: "Pans move as one rigid layer, so lines stay straight and clouds do not stretch.")
