@@ -10,6 +10,7 @@ struct ExportOptions: Equatable {
     enum Quality: String, CaseIterable { case max = "Max", balanced = "Balanced", fast = "Fast" }
     var mode: Mode = .rife
     var quality: Quality = .balanced     // v4: network runs at full / 1/2 / 1/4 size, final warp always full size
+    var precut = false                   // strip dead (duplicate / non-moving) frames before interpolating, like an anime precut
     var holdSwaps = false                // hold a frame across very fast drawing swaps (off by default: it makes busy action step)
     var autoModel = false                // Flowframes: pick RIFE anime for clips drawn on 2s/3s, RIFE v4 otherwise
     var useGPU = false                   // only honored in the GPU build
@@ -480,7 +481,7 @@ final class ExportJob: ObservableObject {
         let h = pk < 1 ? max(2, Int(Double(natH) * pk) / 2 * 2) : natH
 
         // Pass 1: tiny luma signatures for scene cuts and duplicate frames.
-        let analysis = FrameAnalysis(cutThreshold: opts.cutSensitivity, dupThreshold: opts.dupThreshold)
+        let analysis = FrameAnalysis(cutThreshold: opts.cutSensitivity, dupThreshold: opts.precut ? max(opts.dupThreshold, 0.008) : opts.dupThreshold)
         do {
             let reader = try AVAssetReader(asset: asset)
             let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
@@ -504,7 +505,7 @@ final class ExportJob: ObservableObject {
         let srcFPS = Double(analysis.frameCount) / duration
         let rawFPS = opts.outputFPS > 0 ? opts.outputFPS : (opts.outputFPS < 0 ? srcFPS * -opts.outputFPS : srcFPS)
         // Phone clips often report an odd average rate (29.56 fps); a 2x of that is 59.1 fps. Snap to the nearby standard rate.
-        let outFPS = [24.0, 25, 30, 48, 50, 60, 90, 120].first { abs($0 - rawFPS) / $0 < 0.02 } ?? rawFPS
+        let outFPS = [24.0, 25, 30, 48, 50, 60, 90, 120, 240].first { abs($0 - rawFPS) / $0 < 0.02 } ?? rawFPS
         let mapper = SpeedCurveMapper(curve: curve, timeline: timeline, sourceDuration: duration, sourceFPS: srcFPS, outputFPS: outFPS, speedScale: opts.speedScale, trimTail: opts.trimTail)
         let total = mapper.outputFrameCount
         // Live preview window: the output frames around the playhead, picked with the same time map the export uses.
@@ -526,7 +527,7 @@ final class ExportJob: ObservableObject {
         // only during every other interval, which looks like stutter. When many frames are held, interpolate drawing to drawing instead.
         let heldRatio = analysis.heldFrameRatio
         if opts.autoModel { opts.mode = heldRatio > 0.2 ? .anime : .rife }
-        let useDedupe = opts.dedupe || (opts.autoDedupe && heldRatio > 0.2)
+        let useDedupe = opts.dedupe || opts.precut || (opts.autoDedupe && heldRatio > 0.2)
         // What the time map really does, so a curve that has no effect shows up in the export summary.
         var minSpeed = Double.infinity, maxSpeed = 0.0
         var probe = 0
@@ -853,6 +854,7 @@ final class ExportJob: ObservableObject {
         let ramInfo: String = { if let ra = frames as? RandomAccessFrames { return " · RAM granted \(ramGrantedMB) MB, frame cache \(ra.ringFrames) frames / \(ra.cacheBytes / 1_048_576) MB, decoded \(ra.decoded), re-decoded \(ra.redecoded)" }; return " · RAM granted \(ramGrantedMB) MB, streaming decode" }()
         summaryText += " · cuts \(analysis.isCut.filter { $0 }.count), fast swaps \(analysis.isSwap.filter { $0 }.count)\(ramInfo) · peak RAM \(peakMB) MB · occlusion \(occFrames > 0 ? String(format: "%.1f%%", occlSum / Double(occFrames) * 100) : "n/a")"
         if mapper.headTrimmed > 0 { summaryText += String(format: " · start freeze trimmed %.2fs", mapper.headTrimmed) }
+        summaryText += " · dead frames \(Int((heldRatio * 100).rounded()))% \(useDedupe ? "stripped before interpolation" : "kept")"
         summaryText += note
         DispatchQueue.main.async { self.summary = summaryText }
         return outURL
