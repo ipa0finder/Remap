@@ -46,7 +46,10 @@ final class FrameAnalysis {
             let m1 = s.reduce(0) { $0 + Int($1) } / max(s.count, 1)
             let flash = (abs(m1 - m0) > 45 && d > cutThreshold * 1.6) || (abs(m1 - m0) > 60 && (max(m0, m1) > 215 || min(m0, m1) < 25))
             let cut = flash || (d > cutThreshold && hd > histThreshold) || d > cutThreshold * 2.5
-            let dup = !cut && d < dupThreshold
+            // A duplicate must match the first frame of its run, not just its neighbour. Comparing neighbours only lets a slow drift
+            // chain into one long "hold" that freezes and then jumps.
+            let d0 = Self.meanAbsDiff(sigs[runStart[i - 1]], s)
+            let dup = !cut && d < dupThreshold && d0 < dupThreshold * 1.5
             isCut.append(cut)
             isSwap.append(!cut && d > cutThreshold * swapFactor)
             runStart.append(dup ? runStart[i - 1] : i)
