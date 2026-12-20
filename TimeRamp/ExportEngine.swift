@@ -481,7 +481,7 @@ final class ExportJob: ObservableObject {
         let h = pk < 1 ? max(2, Int(Double(natH) * pk) / 2 * 2) : natH
 
         // Pass 1: tiny luma signatures for scene cuts and duplicate frames.
-        let analysis = FrameAnalysis(cutThreshold: opts.cutSensitivity, dupThreshold: opts.precut ? max(opts.dupThreshold, 0.008) : opts.dupThreshold)
+        let analysis = FrameAnalysis(cutThreshold: opts.cutSensitivity, dupThreshold: opts.precut ? max(opts.dupThreshold, 0.006) : opts.dupThreshold)
         do {
             let reader = try AVAssetReader(asset: asset)
             let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
@@ -527,7 +527,7 @@ final class ExportJob: ObservableObject {
         // only during every other interval, which looks like stutter. When many frames are held, interpolate drawing to drawing instead.
         let heldRatio = analysis.heldFrameRatio
         if opts.autoModel { opts.mode = heldRatio > 0.2 ? .anime : .rife }
-        let useDedupe = opts.dedupe || opts.precut || (opts.autoDedupe && heldRatio > 0.2)
+        let useDedupe = opts.dedupe || (opts.precut && heldRatio > 0.05) || (opts.autoDedupe && heldRatio > 0.2)
         // What the time map really does, so a curve that has no effect shows up in the export summary.
         var minSpeed = Double.infinity, maxSpeed = 0.0
         var probe = 0
