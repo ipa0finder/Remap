@@ -130,6 +130,7 @@ struct TailControls: View {
     @Binding var opts: ExportOptions
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            ExportToggle(title: "Warp guard", isOn: $opts.warpGuard, sub: "Replaces parts of an AI frame that match neither neighbouring frame (smears, speckle) with the nearer real frame.")
             ExportToggle(title: "Cut long holds", isOn: $opts.trimTail, sub: "If one picture stays on screen too long, the rest of it is cut so the clip keeps moving. Freezes you added are kept.")
             if opts.trimTail {
                 HStack {
