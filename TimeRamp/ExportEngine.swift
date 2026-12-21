@@ -34,12 +34,76 @@ struct ExportOptions: Equatable {
     var previewCenter: Double? = nil     // source position 0...1 to render around, nil = the whole clip
     var previewSeconds = 2.0
     var previewMaxSide = 0               // longest side in pixels, 0 = full size
+    var warpGuard = true                 // replace AI blocks that have no match in either source frame by the nearer source frame
     var maxHold = 0.12                   // longest time one picture may stay on screen before the rest is cut (seconds)
     var trimTail = true                  // cut a creeping end that no longer moves the picture (explicit freezes are kept)
     var speedScale = 1.0                 // 0.5 = the whole edit plays twice as long; the project's curve and graph are not changed
 }
 
 /// Remembers what the export is doing: shows it on screen when nothing moves, and keeps it if iOS kills the app.
+/// Warp guard. Research on flow-based interpolators (RIFE and others) is consistent: they fail on large non-rigid motion and occlusions, and
+/// the failure shows up as texture or colour that exists in neither source frame. For each 32 px block of an AI frame this checks whether its
+/// line detail and brightness can be found in either source frame within the motion range (+-3 blocks). If not, the block is replaced by the
+/// nearer source frame: a local hold instead of garbage.
+private final class WarpGuard {
+    private let bs = 32, reach = 3
+    private var key = (-1, -1)
+    private var gA: [Float] = [], gB: [Float] = [], mA: [Float] = [], mB: [Float] = []
+    private var cols = 0, rows = 0
+
+    private func stats(_ pb: CVPixelBuffer) -> (g: [Float], m: [Float], c: Int, r: Int) {
+        CVPixelBufferLockBaseAddress(pb, .readOnly); defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), st = CVPixelBufferGetBytesPerRow(pb)
+        guard let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) else { return ([], [], 0, 0) }
+        let c = (w + bs - 1) / bs, r = (h + bs - 1) / bs
+        var g = [Float](repeating: 0, count: c * r), m = g, n = g
+        @inline(__always) func luma(_ x: Int, _ y: Int) -> Int { let p = base + y * st + x * 4; return (Int(p[0]) * 29 + Int(p[1]) * 150 + Int(p[2]) * 77) >> 8 }
+        var y = 0
+        while y < h - 2 {
+            var x = 0
+            while x < w - 2 {
+                let l = luma(x, y), k = (y / bs) * c + x / bs
+                g[k] += Float(abs(luma(x + 2, y) - l) + abs(luma(x, y + 2) - l)); m[k] += Float(l); n[k] += 1
+                x += 2
+            }
+            y += 2
+        }
+        for k in 0..<c * r where n[k] > 0 { g[k] /= n[k]; m[k] /= n[k] }
+        return (g, m, c, r)
+    }
+
+    /// Returns (replaced blocks, total blocks).
+    func apply(synth: CVPixelBuffer, a: CVPixelBuffer, b: CVPixelBuffer, t: Double, key k: (Int, Int)) -> (Int, Int) {
+        if k != key { let sa = stats(a), sb = stats(b); gA = sa.g; mA = sa.m; gB = sb.g; mB = sb.m; cols = sa.c; rows = sa.r; key = k }
+        let ss = stats(synth)
+        guard ss.c == cols, ss.r == rows, cols > 0 else { return (0, 0) }
+        var bad: [Int] = []
+        for j in 0..<rows { for i in 0..<cols {
+            var gMax: Float = 0, lo: Float = 255, hi: Float = 0
+            for dj in -reach...reach { for di in -reach...reach {
+                let ii = i + di, jj = j + dj
+                if ii < 0 || jj < 0 || ii >= cols || jj >= rows { continue }
+                let q = jj * cols + ii
+                gMax = max(gMax, gA[q], gB[q]); lo = min(lo, mA[q], mB[q]); hi = max(hi, mA[q], mB[q])
+            } }
+            let q = j * cols + i
+            if ss.g[q] > 1.7 * gMax + 2 || ss.m[q] > hi + 24 || ss.m[q] < lo - 24 { bad.append(q) }
+        } }
+        if bad.isEmpty { return (0, cols * rows) }
+        let src = t < 0.5 ? a : b
+        CVPixelBufferLockBaseAddress(synth, []); CVPixelBufferLockBaseAddress(src, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(synth, []); CVPixelBufferUnlockBaseAddress(src, .readOnly) }
+        guard let dp = CVPixelBufferGetBaseAddress(synth), let sp = CVPixelBufferGetBaseAddress(src) else { return (0, cols * rows) }
+        let w = CVPixelBufferGetWidth(synth), h = CVPixelBufferGetHeight(synth)
+        let ds = CVPixelBufferGetBytesPerRow(synth), ssr = CVPixelBufferGetBytesPerRow(src)
+        for q in bad {
+            let x0 = (q % cols) * bs, y0 = (q / cols) * bs, x1 = min(x0 + bs, w), y1 = min(y0 + bs, h)
+            for y in y0..<y1 { memcpy(dp + y * ds + x0 * 4, sp + y * ssr + x0 * 4, (x1 - x0) * 4) }
+        }
+        return (bad.count, cols * rows)
+    }
+}
+
 /// Resident memory footprint of this app in MB (the number iOS uses for memory kills).
 private func footprintMB() -> Int {
     var info = task_vm_info_data_t()
@@ -665,6 +729,8 @@ final class ExportJob: ObservableObject {
         var flowSeconds = 0.0
         var guardFrames = 0
         var peakMB = 0
+        let warpTool = WarpGuard()
+        var guardBad = 0, guardAll = 0
         let ramGrantedMB = os_proc_available_memory() / 1_048_576
         var occlSum = 0.0, occFrames = 0
         func timed<T>(_ work: () -> T) -> T { let t0 = Date(); defer { flowSeconds += Date().timeIntervalSince(t0) }; return work() }
@@ -752,7 +818,10 @@ final class ExportJob: ObservableObject {
                 }
                 if !done, let r = rife, !rifeFailed {
                     r.pairKey = (Int64(plan.a) << 32) | Int64(plan.b)
-                    do { try r.interpolate(from: fa, to: fb, t: plan.t, output: dstBuf); done = true; aiFrames += 1 }
+                    do {
+                        try r.interpolate(from: fa, to: fb, t: plan.t, output: dstBuf); done = true; aiFrames += 1
+                        if opts.warpGuard { let g = warpTool.apply(synth: dstBuf, a: fa, b: fb, t: plan.t, key: (plan.a, plan.b)); guardBad += g.0; guardAll += g.1 }
+                    }
                     catch { rifeFailed = true; rifeError = error.localizedDescription }
                 }
                 if !done && opts.mode == .flow {
@@ -857,6 +926,7 @@ final class ExportJob: ObservableObject {
         if mapper.holdsCut > 0 { summaryText += String(format: " · %d long holds cut (-%.2fs)", mapper.holdsCut, mapper.holdRemoved) }
         if mapper.headTrimmed > 0 { summaryText += String(format: " · start freeze trimmed %.2fs", mapper.headTrimmed) }
         summaryText += " · dead frames \(Int((heldRatio * 100).rounded()))% \(useDedupe ? "stripped before interpolation" : "kept")"
+        if guardAll > 0 { summaryText += String(format: " · warp guard replaced %.1f%% of AI blocks", Double(guardBad) / Double(guardAll) * 100) }
         summaryText += note
         DispatchQueue.main.async { self.summary = summaryText }
         return outURL
