@@ -820,7 +820,7 @@ final class ExportJob: ObservableObject {
                     r.pairKey = (Int64(plan.a) << 32) | Int64(plan.b)
                     do {
                         try r.interpolate(from: fa, to: fb, t: plan.t, output: dstBuf); done = true; aiFrames += 1
-                        if opts.warpGuard { let g = warpTool.apply(synth: dstBuf, a: fa, b: fb, t: plan.t, key: (plan.a, plan.b)); guardBad += g.0; guardAll += g.1 }
+                        if opts.warpGuard { let g = warpTool.apply(synth: dstBuf, a: fa, b: fb, t: Double(plan.t), key: (plan.a, plan.b)); guardBad += g.0; guardAll += g.1 }
                     }
                     catch { rifeFailed = true; rifeError = error.localizedDescription }
                 }
