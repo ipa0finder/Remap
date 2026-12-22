@@ -9,7 +9,8 @@ struct Tool: Identifiable {
 }
 
 private let row1 = [Tool(title: "Time\nRemap", kind: .bezier, live: true),
-                    Tool(title: "Depth\nMap", kind: .depth, live: false)]
+                    Tool(title: "Depth\nMap", kind: .depth, live: false),
+                    Tool(title: "Parts\nStudio", kind: .circuit, live: true)]
 
 private let ice = Color(red: 0.361, green: 0.882, blue: 0.902)   // #5CE1E6
 private let sky = Color(red: 0.22, green: 0.714, blue: 1.0)      // #38B6FF
@@ -18,6 +19,7 @@ struct HomeView: View {
     @EnvironmentObject var player: PlayerModel
     @State private var pick: PhotosPickerItem?
     @State private var editor = false
+    @State private var parts = false
     @State private var toast: String?
 
     var body: some View {
@@ -39,6 +41,8 @@ struct HomeView: View {
                             ForEach(0..<5, id: \.self) { PhotoCard(palette: palettes[($0 + 2) % palettes.count], w: 124, h: 124, labels: false) }
                         }.padding(.horizontal, 12)
                     }
+                    Text("Credits to Camie").font(.system(size: 13, weight: .medium)).foregroundColor(.gray)
+                        .frame(maxWidth: .infinity).padding(.top, 22)
                 }
                 .padding(.top, 8).padding(.bottom, 48)
             }
@@ -53,6 +57,7 @@ struct HomeView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity)).zIndex(2)
             }
         }
+        .fullScreenCover(isPresented: $parts) { PartsStudioView(onClose: { parts = false }) }
         .onChange(of: pick) { item in
             Task { if let m = try? await item?.loadTransferable(type: Movie.self) { player.load(m.url); Haptic.thud() } }
         }
@@ -106,7 +111,9 @@ struct HomeView: View {
 
     func open(_ t: Tool) {
         Haptic.tap()
-        if t.live {
+        if t.title == "Parts\nStudio" {
+            parts = true
+        } else if t.live {
             withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) { editor = true }
         } else {
             withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) { toast = "\(t.title.replacingOccurrences(of: "\n", with: " ")) is coming soon" }
