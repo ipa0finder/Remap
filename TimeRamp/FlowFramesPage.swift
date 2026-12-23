@@ -34,7 +34,7 @@ struct FlowframesPage: View {
         var o = ExportOptions.flowframes
         o.autoModel = false
         o.precut = true
-        o.mode = .anime
+        o.mode = .rife
         o.useGPU = RIFEInterpolator.gpuAvailable()     // the GPU build runs the networks several times faster
         _opts = State(initialValue: o)
     }
@@ -113,7 +113,7 @@ struct FlowframesPage: View {
     private var modelSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             exportLabel("AI model")
-            SegmentedChips(options: [("RIFE anime", ExportOptions.Mode.anime), ("RIFE v4", ExportOptions.Mode.rife)], selection: $opts.mode)
+            SegmentedChips(options: [("RIFE 4.25", ExportOptions.Mode.rife)], selection: $opts.mode)
             exportLabel("Quality")
             SegmentedChips(options: ExportOptions.Quality.allCases.map { ($0.rawValue, $0) }, selection: $opts.quality)
             Text(exportQualityNote(opts.quality)).font(.system(size: 11)).opacity(0.5)
