@@ -30,7 +30,7 @@ struct TwixtorPage: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            AppBackdrop()
             VStack(spacing: 0) {
                 topBar
                 ScrollView(showsIndicators: false) {
@@ -52,7 +52,7 @@ struct TwixtorPage: View {
                 .scrollDisabled(graphBusy)
             }
         }
-        .foregroundColor(.white)
+        .foregroundColor(Color.primary)
         .modifier(AutoShare(job: job, armed: $autoShare))
         .onChange(of: opts.mode) { m in
             opts.autoModel = false
@@ -199,7 +199,7 @@ struct TwixtorPage: View {
             Haptic.thud()
             job.start(url: url, curve: curve, timeline: timeline, options: opts)
         } label: {
-            Text("Export with Twixtor").font(.system(size: 16, weight: .bold)).foregroundColor(.white)
+            Text("Export with Twixtor").font(.system(size: 16, weight: .bold)).foregroundColor(Color.primary)
                 .frame(maxWidth: .infinity).padding(.vertical, 13)
                 .background(player.hasVideo ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.white.opacity(0.09)),
                             in: RoundedRectangle(cornerRadius: 6, style: .continuous))
