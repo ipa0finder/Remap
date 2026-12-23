@@ -605,7 +605,8 @@ bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, fl
             return NO;
         }
     }
-    const int wp = (w + 31) / 32 * 32, hp = (h + 31) / 32 * 32;
+    const int wp = (w + 127) / 128 * 128, hp = (h + 127) / 128 * 128;
+    NSLog(@"RIFE input %dx%d padded %dx%d", w, h, wp, hp);
     ncnn::Mat res;
     bool paddedResult = true;
 
@@ -613,7 +614,7 @@ bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, fl
         bool done = false;
         if (_flowDivisor > 1) {
             ncnn::Mat f0 = PrepareFull(a), f1 = PrepareFull(b);
-            if (V4Hybrid(_flow, f0, f1, t, (int)_flowDivisor, res)) { done = true; paddedResult = false; }
+            if (false && V4Hybrid(_flow, f0, f1, t, (int)_flowDivisor, res)) { done = true; paddedResult = false; }
         }
         if (!done) {
             ncnn::Mat in0 = PrepareInput(a, wp, hp), in1 = PrepareInput(b, wp, hp);
