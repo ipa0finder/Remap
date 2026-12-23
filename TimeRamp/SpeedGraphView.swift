@@ -95,8 +95,8 @@ struct SpeedGraphView: View {
                 }
                 var ph = Path(); let x = progress * W
                 ph.move(to: CGPoint(x: x, y: 0)); ph.addLine(to: CGPoint(x: x, y: size.height))
-                ctx.stroke(ph, with: .color(.orange), lineWidth: 2)
-                ctx.fill(Path(ellipseIn: CGRect(x: x - 6, y: ruler - 6, width: 12, height: 12)), with: .color(.orange))
+                ctx.stroke(ph, with: .color(.gray), lineWidth: 2)
+                ctx.fill(Path(ellipseIn: CGRect(x: x - 6, y: ruler - 6, width: 12, height: 12)), with: .color(.gray))
             }
             .allowsHitTesting(false)
 
@@ -119,7 +119,7 @@ struct SpeedGraphView: View {
                 ZStack {
                     Color.clear.frame(width: 44, height: 44).contentShape(Circle())
                     RoundedRectangle(cornerRadius: 3, style: .continuous)
-                        .fill(k.id == selected ? Color.primary : Theme.cyan)
+                        .fill(k.id == selected ? Color.primary : Color.gray)
                         .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).stroke(Color.black, lineWidth: 2))
                         .frame(width: 15, height: 15).rotationEffect(.degrees(45))
                         .scaleEffect(k.id == selected ? 1.3 : 1)
@@ -144,7 +144,7 @@ struct SpeedGraphView: View {
 
     func handleDot(_ k: Keyframe, out: Bool, _ W: CGFloat) -> some View {
         let h = out ? k.outH : k.inH
-        return Circle().fill(Color.orange).overlay(Circle().stroke(Color.black, lineWidth: 2))
+        return Circle().fill(Color.gray).overlay(Circle().stroke(Color.black, lineWidth: 2))
             .frame(width: 14, height: 14).padding(14).contentShape(Circle())
             .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("g")).onChanged { g in
                 onInteract(true)
