@@ -4,7 +4,7 @@ import UIKit
 enum Theme {
     static let cyan = Color(red: 0.361, green: 0.882, blue: 0.902)
     static let blue = Color(red: 0.22, green: 0.714, blue: 1.0)
-    static let card = Color(white: 0.075)
+    static let card = Color(UIColor { UIColor(white: $0.userInterfaceStyle == .dark ? 0.12 : 1, alpha: 0.6) })
     static let grad = LinearGradient(colors: [cyan, blue], startPoint: .topLeading, endPoint: .bottomTrailing)
 }
 
