@@ -19,7 +19,12 @@ struct HomeView: View {
     @EnvironmentObject var player: PlayerModel
     @State private var pick: PhotosPickerItem?
     @State private var editor = false
+    @EnvironmentObject private var curve: SpeedCurve
+    @EnvironmentObject private var timeline: Timeline
     @State private var parts = false
+    @State private var resume: UUID?
+    @State private var projects = ProjectStore.all()
+    @Environment(\.scenePhase) private var phase
     @State private var backgrounds = false
     @AppStorage("lightMode") private var lightMode = false
     @State private var toast: String?
@@ -31,6 +36,7 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     header.padding(.horizontal, 12).padding(.bottom, 10)
                     HStack(spacing: 8) { ForEach(row1) { tile($0, width: nil) } }.padding(.horizontal, 12)
+                    ProjectShelf(projects: projects, open: openProject, changed: reload).padding(.top, 14)
                     Text("Credits to Camie").font(.system(size: 13, weight: .medium)).foregroundColor(.gray)
                         .frame(maxWidth: .infinity).padding(.top, 22)
                 }
@@ -48,7 +54,8 @@ struct HomeView: View {
             }
         }
         .sheet(isPresented: $backgrounds) { BackgroundSheet() }
-        .fullScreenCover(isPresented: $parts) { PartsStudioView(onClose: { parts = false }) }
+        .fullScreenCover(isPresented: $parts) { PartsStudioView(resume: resume, onClose: { parts = false; reload() }) }
+        .onChange(of: phase) { p in if p != .active && editor { ProjectStore.saveRemap(player, curve, timeline) } }
         .onChange(of: pick) { item in
             Task { if let m = try? await item?.loadTransferable(type: Movie.self) { player.load(m.url); Haptic.thud() } }
         }
@@ -102,7 +109,7 @@ struct HomeView: View {
     func open(_ t: Tool) {
         Haptic.tap()
         if t.title == "Parts\nStudio" {
-            parts = true
+            resume = nil; parts = true
         } else if t.live {
             withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) { editor = true }
         } else {
@@ -111,8 +118,16 @@ struct HomeView: View {
         }
     }
 
+    func reload() { projects = ProjectStore.all() }
+
+    func openProject(_ p: Project) {
+        if p.tool == "parts" { resume = p.id; parts = true }
+        else if ProjectStore.openRemap(p.id, player, curve, timeline) { withAnimation { editor = true } }
+    }
+
     func closeEditor() {
         Haptic.tap(); player.pause()
+        ProjectStore.saveRemap(player, curve, timeline); reload()
         withAnimation(.spring(response: 0.5, dampingFraction: 0.9)) { editor = false }
     }
 }
