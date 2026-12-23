@@ -27,12 +27,29 @@ jobs:
           echo "NCNN_INC_PARENT=$(dirname "$D")" >> "$GITHUB_ENV"
       - name: Fetch RIFE 4.25 (ncnn)
         run: |
-          mkdir -p Models/v4
+          rm -rf Models/v4      # stale tracked 4.6 files
+          mkdir -p Models/rife-v4.25
           BASE=https://github.com/TNTwise/rife-ncnn-vulkan/raw/13338e38debe2e400b3eeecf6792312d01a692f9/models/rife-v4.25
-          for f in flownet.param flownet.bin; do curl -fL --retry 3 -o "Models/v4/$f" "$BASE/$f"; done
-          grep -q rife.Warp Models/v4/flownet.param
-          test "$(wc -c < Models/v4/flownet.bin)" -gt 5000000
-          shasum -a 256 Models/v4/flownet.*
+          for f in flownet.param flownet.bin; do curl -fL --retry 3 -o "Models/rife-v4.25/$f" "$BASE/$f"; done
+          grep -q rife.Warp Models/rife-v4.25/flownet.param
+          test "$(wc -c < Models/rife-v4.25/flownet.bin)" -gt 5000000
+          shasum -a 256 Models/rife-v4.25/flownet.*
+          python3 - <<'PY'
+          import os, collections
+          d='Models/rife-v4.25/'; total=0; kinds=collections.Counter()
+          for line in open(d+'flownet.param').read().split('\n')[2:]:
+              t=line.split()
+              if not t: continue
+              kind=t[0]; kinds[kind]+=1
+              a=dict((int(k),v) for k,v in (x.split('=',1) for x in t[4+int(t[2])+int(t[3]):] if '=' in x) if int(k)>=0)
+              g=lambda k:int(float(a.get(k,0)))
+              if kind in ('Convolution','ConvolutionDepthWise','Deconvolution','DeconvolutionDepthWise'): total+=4+(g(6)*2+3)//4*4+4*(g(0) if g(5) else 0)
+              elif kind=='PReLU': total+=4*g(0)
+              elif kind=='MemoryData': total+=4*max(g(0),1)*max(g(1),1)*max(g(11),1)*max(g(2),1)
+          got=os.path.getsize(d+'flownet.bin')
+          print('expected',total,'actual',got,dict(kinds))
+          if total!=got: print('::warning::RIFE size check differs: expected %d, got %d'%(total,got))
+          PY
       - run: brew install xcodegen && xcodegen generate --spec project-gpu.yml
       - name: Build unsigned
         run: |
