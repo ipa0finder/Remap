@@ -66,7 +66,7 @@ struct AppBackdrop: View {
     }
 }
 
-private final class PlayerView: UIView {
+private final class BackdropPlayerView: UIView {
     override class var layerClass: AnyClass { AVPlayerLayer.self }
     var looper: AVPlayerLooper?
 }
@@ -75,7 +75,7 @@ private struct MediaView: UIViewRepresentable {
     let url: URL
     func makeUIView(context: Context) -> UIView {
         if Backgrounds.videos.contains(url.pathExtension) {
-            let view = PlayerView(), player = AVQueuePlayer()
+            let view = BackdropPlayerView(), player = AVQueuePlayer()
             player.isMuted = true
             player.preventsDisplaySleepDuringVideoPlayback = false
             view.looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
