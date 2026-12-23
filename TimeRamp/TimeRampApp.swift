@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct TimeRampApp: App {
+    @AppStorage("lightMode") private var lightMode = false
     @ObservedObject private var curve = SpeedCurve.shared
     @ObservedObject private var timeline = Timeline.shared
     @StateObject private var player = PlayerModel()
@@ -11,7 +12,7 @@ struct TimeRampApp: App {
                 .environmentObject(curve)
                 .environmentObject(timeline)
                 .environmentObject(player)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(lightMode ? .light : .dark)
                 .onAppear { player.curve = curve; player.timeline = timeline }
         }
     }
