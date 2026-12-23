@@ -12,8 +12,8 @@ private let row1 = [Tool(title: "Time\nRemap", kind: .bezier, live: true),
                     Tool(title: "Depth\nMap", kind: .depth, live: false),
                     Tool(title: "Parts\nStudio", kind: .circuit, live: true)]
 
-private let ice = Color(red: 0.361, green: 0.882, blue: 0.902)   // #5CE1E6
-private let sky = Color(red: 0.22, green: 0.714, blue: 1.0)      // #38B6FF
+private let ice = Color.primary
+private let sky = Color.gray
 
 struct HomeView: View {
     @EnvironmentObject var player: PlayerModel
@@ -31,18 +31,6 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     header.padding(.horizontal, 12).padding(.bottom, 10)
                     HStack(spacing: 8) { ForEach(row1) { tile($0, width: nil) } }.padding(.horizontal, 12)
-                    sectionHeader("New").padding(.top, 14)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(0..<5, id: \.self) { PhotoCard(palette: palettes[$0 % palettes.count], w: 112, h: 150, labels: true) }
-                        }.padding(.horizontal, 12)
-                    }
-                    sectionHeader("Highlight").padding(.top, 10)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(0..<5, id: \.self) { PhotoCard(palette: palettes[($0 + 2) % palettes.count], w: 124, h: 124, labels: false) }
-                        }.padding(.horizontal, 12)
-                    }
                     Text("Credits to Camie").font(.system(size: 13, weight: .medium)).foregroundColor(.gray)
                         .frame(maxWidth: .infinity).padding(.top, 22)
                 }
@@ -87,7 +75,8 @@ struct HomeView: View {
     func tile(_ t: Tool, width: CGFloat?) -> some View {
         Button { open(t) } label: {
             ZStack(alignment: .topLeading) {
-                LinearGradient(colors: [ice, sky], startPoint: .topLeading, endPoint: .bottomTrailing)
+                Theme.card
+                RoundedRectangle(cornerRadius: 5, style: .continuous).stroke(Color.primary.opacity(0.35), lineWidth: 1)
                 GeometryReader { g in
                     TileArt(kind: t.kind).frame(width: g.size.width * 0.42, height: g.size.height * 0.8)
                         .position(x: g.size.width * 0.79, y: g.size.height * 0.56)
@@ -170,7 +159,7 @@ struct TileArt: View {
         Canvas { ctx, size in
             let s = min(size.width, size.height) / 100
             let ox = (size.width - 100 * s) / 2, oy = (size.height - 100 * s) / 2
-            let col = Color.white.opacity(0.62)
+            let col = Color.primary.opacity(0.62)
             let st = StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
             func P(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
             func line(_ pts: [(CGFloat, CGFloat)], close: Bool = false) {
