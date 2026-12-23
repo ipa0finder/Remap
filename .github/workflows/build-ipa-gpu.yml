@@ -33,6 +33,13 @@ jobs:
           D=$(dirname "$NET_H")
           echo "NCNN_INC=$D" >> "$GITHUB_ENV"
           echo "NCNN_INC_PARENT=$(dirname "$D")" >> "$GITHUB_ENV"
+      - name: Fetch RIFE 4.25 (ncnn)
+        run: |
+          BASE=https://github.com/TNTwise/rife-ncnn-vulkan/raw/13338e38debe2e400b3eeecf6792312d01a692f9/models/rife-v4.25
+          for f in flownet.param flownet.bin; do curl -fL --retry 3 -o "Models/v4/$f" "$BASE/$f"; done
+          grep -q rife.Warp Models/v4/flownet.param
+          test "$(wc -c < Models/v4/flownet.bin)" -gt 5000000
+          shasum -a 256 Models/v4/flownet.*
       - run: brew install xcodegen && xcodegen generate --spec project-gpu.yml
       - name: Build unsigned
         run: |
