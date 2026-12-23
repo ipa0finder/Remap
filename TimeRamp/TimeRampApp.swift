@@ -12,6 +12,7 @@ struct TimeRampApp: App {
                 .environmentObject(curve)
                 .environmentObject(timeline)
                 .environmentObject(player)
+                .tint(.gray)
                 .preferredColorScheme(lightMode ? .light : .dark)
                 .onAppear { player.curve = curve; player.timeline = timeline }
         }
