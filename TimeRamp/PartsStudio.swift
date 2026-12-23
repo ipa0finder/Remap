@@ -3,6 +3,68 @@ import PhotosUI
 import CoreML
 import Vision
 import CoreImage
+import Compression
+import os
+
+private func unzip(_ url: URL, to dir: URL) throws {
+    let d = [UInt8](try Data(contentsOf: url))
+    func le(_ o: Int, _ n: Int) -> Int { (0..<n).reduce(0) { $0 | Int(d[o + $1]) << (8 * $1) } }
+    guard d.count > 22, let end = stride(from: d.count - 22, through: 0, by: -1).first(where: { le($0, 4) == 0x06054b50 }) else { throw Failure("Bad zip") }
+    var p = le(end + 16, 4)
+    for _ in 0..<le(end + 10, 2) {
+        let method = le(p + 10, 2), packed = le(p + 20, 4), size = le(p + 24, 4), n = le(p + 28, 2), local = le(p + 42, 4)
+        let name = String(decoding: d[(p + 46)..<(p + 46 + n)], as: UTF8.self)
+        p += 46 + n + le(p + 30, 2) + le(p + 32, 2)
+        if name.hasSuffix("/") || name.contains("..") || name.hasPrefix("__MACOSX") { continue }
+        let start = local + 30 + le(local + 26, 2) + le(local + 28, 2)
+        var bytes = [UInt8](d[start..<(start + packed)])
+        if method == 8 {
+            var out = [UInt8](repeating: 0, count: size)
+            guard compression_decode_buffer(&out, size, bytes, packed, nil, COMPRESSION_ZLIB) == size else { throw Failure("Unzip failed") }
+            bytes = out
+        }
+        let file = dir.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(bytes).write(to: file)
+    }
+}
+
+/// Tiled anime super-resolution, capped at 2048 px; skipped for large images or low memory.
+private func upscale(_ image: UIImage) throws -> UIImage {
+    let sw = image.size.width * image.scale, sh = image.size.height * image.scale
+    guard max(sw, sh) < 1536, os_proc_available_memory() > 900_000_000 else { return image }
+    let model = try MLModel(contentsOf: ModelStore.compiled("Upscale"))
+    guard let input = model.modelDescription.inputDescriptionsByName.first, let c = input.value.imageConstraint else { throw Failure("Upscaler input") }
+    let tile = c.pixelsWide, k = min(4, 2048 / max(sw, sh))
+    let f = UIGraphicsImageRendererFormat(); f.scale = 1
+    let square = CGSize(width: tile, height: tile)
+    var failure: Error?
+    let result = UIGraphicsImageRenderer(size: CGSize(width: sw * k, height: sh * k), format: f).image { ctx in
+        for y in stride(from: 0, to: Int(sh), by: tile - 32) {
+            for x in stride(from: 0, to: Int(sw), by: tile - 32) {
+                autoreleasepool {
+                    do {
+                        let t = UIGraphicsImageRenderer(size: square, format: f).image { g in
+                            UIColor.white.setFill(); g.fill(CGRect(origin: .zero, size: square))
+                            image.draw(in: CGRect(x: CGFloat(-x), y: CGFloat(-y), width: sw, height: sh))
+                        }
+                        let value = try MLFeatureValue(cgImage: t.cgImage!, constraint: c, options: nil)
+                        let out = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: [input.key: value]))
+                        guard let name = out.featureNames.first, let buf = out.featureValue(for: name)?.imageBufferValue else { throw Failure("Upscaler output") }
+                        let ci = CIImage(cvPixelBuffer: buf)
+                        guard let cg = CIContext().createCGImage(ci, from: ci.extent) else { throw Failure("Upscaler image") }
+                        ctx.cgContext.saveGState()
+                        ctx.cgContext.clip(to: CGRect(x: CGFloat(x == 0 ? 0 : x + 16) * k, y: CGFloat(y == 0 ? 0 : y + 16) * k, width: CGFloat(tile) * k, height: CGFloat(tile) * k))
+                        UIImage(cgImage: cg).draw(in: CGRect(x: CGFloat(x) * k, y: CGFloat(y) * k, width: CGFloat(tile) * k, height: CGFloat(tile) * k))
+                        ctx.cgContext.restoreGState()
+                    } catch { failure = error }
+                }
+            }
+        }
+    }
+    if let e = failure { throw e }
+    return result
+}
 
 private struct Failure: LocalizedError {
     let errorDescription: String?
@@ -11,11 +73,11 @@ private struct Failure: LocalizedError {
 
 // MARK: - Model download (runs once, then everything is offline)
 private enum ModelStore {
-    static let sizeText = "about 0.23 GB"
+    static let sizeText = "about 0.24 GB"
     static let models = [("Parts", "VioletXF/manga-character-parts-coreml"), ("LaMa", "singletonstudio/LaMa-CoreML")]
     static var dir: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("PartsModels") }
     static func compiled(_ n: String) -> URL { dir.appendingPathComponent("\(n).mlmodelc") }
-    static var installed: Bool { models.allSatisfy { FileManager.default.fileExists(atPath: compiled($0.0).path) } }
+    static var installed: Bool { (models.map { $0.0 } + ["Upscale"]).allSatisfy { FileManager.default.fileExists(atPath: compiled($0).path) } }
 
     static func install(status: @MainActor (String) -> Void) async throws {
         let fm = FileManager.default
@@ -36,6 +98,17 @@ private enum ModelStore {
             let built = try await MLModel.compileModel(at: pack)
             try fm.moveItem(at: built, to: compiled(name))
             try? fm.removeItem(at: pack)
+        }
+        if !fm.fileExists(atPath: compiled("Upscale").path) {
+            await status("Downloading upscaler…")
+            let link = URL(string: "https://huggingface.co/ddutchie/archwiz-upscalers/resolve/main/RealESRGAN_x4plus_anime_6B.mlpackage.zip")!
+            let (zip, resp) = try await URLSession.shared.download(from: link)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw Failure("Download failed: upscaler") }
+            let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try unzip(zip, to: folder)
+            guard let pack = fm.enumerator(at: folder, includingPropertiesForKeys: nil)?.compactMap({ $0 as? URL }).first(where: { $0.pathExtension == "mlpackage" }) else { throw Failure("No model in zip") }
+            let built = try await MLModel.compileModel(at: pack)
+            try fm.moveItem(at: built, to: compiled("Upscale"))
         }
     }
 }
@@ -60,13 +133,13 @@ private struct Splitter {
     let w: Int, h: Int
     var px: [UInt8]              // RGBA; alpha 0 = background
     var part: [Int] = []         // per pixel, -1 = background
-    static let names = ["Body and clothes", "Neck", "Ears", "Face", "Nose", "Mouth", "Eyes", "Brows", "Glasses", "Hair", "Hat"]
-    // model class (19 face-parsing classes) -> part, listed back to front
-    static let map = [0, 3, 7, 7, 6, 6, 8, 2, 2, 2, 4, 5, 5, 5, 1, 0, 0, 9, 10]
+    static let names = ["Back Hair", "Body and clothes", "Neck", "Face", "Mouth", "Nose", "Eyes", "Brows", "Front Hair"]
+    // 19 face-parsing classes -> layer (ears and earrings join Face, glasses join Eyes)
+    static let map = [1, 3, 7, 7, 6, 6, 6, 3, 3, 3, 5, 4, 4, 4, 2, 1, 1, 8, 8]
 
     init(_ image: UIImage) throws {
         let sw = image.size.width * image.scale, sh = image.size.height * image.scale
-        let k = min(1, 1536 / max(sw, sh))
+        let k = min(1, 2048 / max(sw, sh))
         let width = max(1, Int(sw * k)), height = max(1, Int(sh * k))
         var data = [UInt8](repeating: 255, count: width * height * 4)
         let f = UIGraphicsImageRendererFormat(); f.scale = 1
@@ -98,7 +171,10 @@ private struct Splitter {
         guard let base = CVPixelBufferGetBaseAddress(mask) else { return }
         for y in 0..<h {
             let row = base.advanced(by: y * CVPixelBufferGetBytesPerRow(mask)).assumingMemoryBound(to: Float.self)
-            for x in 0..<w where row[x] < 0.5 { px[(y * w + x) * 4 + 3] = 0 }
+            for x in 0..<w {
+                let v = max(0, min(1, row[x]))                 // soft matte edge
+                px[(y * w + x) * 4 + 3] = v < 0.05 ? 0 : UInt8(v * 255)
+            }
         }
     }
 
@@ -150,33 +226,100 @@ private struct Splitter {
             if x >= 0 && y >= 0 && x < side && y < side { cls = close[(y * 512 / side) * 512 + x * 512 / side] }
             part[p] = Splitter.map[min(18, max(0, cls))]
         }
+        clean(minArea: side * side * 15 / 10000)
+        splitHair()
     }
 
-    /// Area of a lower part that is hidden behind the parts above it.
+    func around(_ p: Int) -> [Int] {
+        [p % w > 0 ? p - 1 : p, p % w < w - 1 ? p + 1 : p, p >= w ? p - w : p, p < w * (h - 1) ? p + w : p]
+    }
+
+    /// Merges small islands into the neighbouring layer.
+    mutating func clean(minArea: Int) {
+        var seen = [Bool](repeating: false, count: w * h)
+        for s in 0..<(w * h) where part[s] >= 0 && !seen[s] {
+            let id = part[s]
+            var q = [s], head = 0, near = [Int](repeating: 0, count: 9)
+            seen[s] = true
+            while head < q.count {
+                let p = q[head]; head += 1
+                for n in around(p) {
+                    if part[n] == id { if !seen[n] { seen[n] = true; q.append(n) } }
+                    else if part[n] >= 0 { near[part[n]] += 1 }
+                }
+            }
+            if q.count < minArea, let best = near.indices.max(by: { near[$0] < near[$1] }), near[best] > 0 {
+                for p in q { part[p] = best }
+            }
+        }
+    }
+
+    /// Hair over the face or above it is front hair, the rest is back hair.
+    mutating func splitHair() {
+        guard let f = box([3]) else { return }
+        let fw = Double(f.2 - f.0 + 1), fh = Double(f.3 - f.1 + 1)
+        let cx = Double(f.0 + f.2) / 2, cy = Double(f.1 + f.3) / 2 - fh * 0.15
+        for p in 0..<(w * h) where part[p] == 8 && p / w >= f.1 {
+            let dx = (Double(p % w) - cx) / (fw * 0.6), dy = (Double(p / w) - cy) / (fh * 0.75)
+            if dx * dx + dy * dy > 1 { part[p] = 0 }
+        }
+    }
+
+    /// Pixels of `into` layers within `steps` of layer `id`, with their distance.
+    func ring(_ id: Int, _ steps: Int, _ into: Set<Int>) -> [(Int, Int)] {
+        var seen = [Bool](repeating: false, count: w * h), out: [(Int, Int)] = []
+        var front = (0..<(w * h)).filter { part[$0] == id }
+        for d in 0..<max(0, steps) {
+            var next: [Int] = []
+            for p in front {
+                for n in around(p) where !seen[n] && into.contains(part[n]) { seen[n] = true; next.append(n); out.append((n, d)) }
+            }
+            front = next
+        }
+        return out
+    }
+
+    /// Area of a lower layer that the layers above it cover.
     func hidden(_ id: Int) -> [Bool] {
         var hole = [Bool](repeating: false, count: w * h)
-        guard let b = box([id]) else { return hole }
-        if id == 0 {
-            var front = (0..<(w * h)).filter { part[$0] == 0 }
-            for _ in 0..<(w / 20) {
-                var next: [Int] = []
-                for p in front {
-                    for n in [p - 1, p + 1, p - w, p + w] where n >= 0 && n < w * h && part[n] > 0 && !hole[n] { hole[n] = true; next.append(n) }
-                }
-                front = next
+        let face = box([3])
+        let fh = face.map { $0.3 - $0.1 } ?? h / 4
+        var grown: [(Int, Int)] = []
+        if id == 0 { grown = ring(0, max(12, fh / 12), [2, 3, 8]) }
+        if id == 1 { grown = ring(1, w / 20, [2, 3, 8]) }
+        if id == 2 { grown = ring(2, max(20, fh / 5), [3, 4, 5, 6, 7, 8]) }
+        if id == 3, let b = face {
+            for f in 4...8 { grown += ring(f, max(8, fh / 40), [3]) }
+            let top = Double(b.1) - Double(fh) * 0.45
+            let cx = Double(b.0 + b.2) / 2, cy = (top + Double(b.3)) / 2
+            let rx = max(1, Double(b.2 - b.0) / 2), ry = max(1, (Double(b.3) - top) / 2)
+            for p in 0..<(w * h) where part[p] > 3 {
+                let dx = (Double(p % w) - cx) / rx, dy = (Double(p / w) - cy) / ry
+                hole[p] = dx * dx + dy * dy <= 1
             }
-            return hole
         }
-        // Face and neck: complete the head / neck shape upwards as an ellipse
-        let bw = Double(b.2 - b.0), bh = Double(b.3 - b.1)
-        let top = Double(b.1) - bh * (id == 3 ? 0.45 : 0.6)
-        let cx = Double(b.0 + b.2) / 2, cy = (top + Double(b.3)) / 2
-        let rx = max(1, bw / 2), ry = max(1, (Double(b.3) - top) / 2)
-        for p in 0..<(w * h) where part[p] > id {
-            let dx = (Double(p % w) - cx) / rx, dy = (Double(p / w) - cy) / ry
-            hole[p] = dx * dx + dy * dy <= 1
-        }
+        for (p, _) in grown { hole[p] = true }
         return hole
+    }
+
+    /// Soft outer edge, then 4 px of colour bleed under alpha 0 to stop halos.
+    func finish(_ layer: inout [UInt8]) {
+        let solid = (0..<(w * h)).filter { layer[$0 * 4 + 3] > 0 }
+        var seen = [Bool](repeating: false, count: w * h)
+        for p in solid { seen[p] = true }
+        var front = solid
+        for step in 0..<4 {
+            var next: [Int] = []
+            for p in front {
+                for n in around(p) where !seen[n] {
+                    seen[n] = true; next.append(n)
+                    let soft = step == 0 && px[n * 4 + 3] > 0
+                    for c in 0..<3 { layer[n * 4 + c] = soft ? px[n * 4 + c] : layer[p * 4 + c] }
+                    if soft { layer[n * 4 + 3] = px[n * 4 + 3] / 3 }
+                }
+            }
+            front = next
+        }
     }
 
     /// LaMa repaints the hidden area, seeing only this part's own colours.
@@ -214,7 +357,8 @@ private struct Splitter {
         }
     }
 
-    func run() throws -> (URL, [PartLayer]) {
+    func run() throws -> (URL, [PartLayer], Int) {
+        var covered = [Bool](repeating: false, count: w * h)
         var copy = self
         let config = MLModelConfiguration(); config.computeUnits = .cpuAndGPU
         try copy.split(try MLModel(contentsOf: ModelStore.compiled("Parts"), configuration: config))
@@ -222,13 +366,20 @@ private struct Splitter {
         var parts: [PartLayer] = [], records = Data(), planes = Data()
         let tmp = FileManager.default.temporaryDirectory
         for id in 0..<Splitter.names.count {
-            var layer = [UInt8](repeating: 0, count: w * h * 4), count = 0
+            var layer = [UInt8](repeating: 0, count: w * h * 4)
             for p in 0..<(w * h) where copy.part[p] == id {
                 for c in 0..<4 { layer[p * 4 + c] = copy.px[p * 4 + c] }
-                count += 1
             }
-            if count < 20 { continue }
-            if [0, 1, 3].contains(id) { try copy.redraw(&layer, id: id, hole: copy.hidden(id), lama: lama) }
+            if (4...7).contains(id) {            // padded, feathered facial features
+                let pad = max(6, w / (id == 5 ? 90 : 180))
+                for (p, d) in copy.ring(id, pad, [3]) {
+                    for c in 0..<3 { layer[p * 4 + c] = copy.px[p * 4 + c] }
+                    layer[p * 4 + 3] = UInt8(Int(copy.px[p * 4 + 3]) * (pad - d) / (pad + 1))
+                }
+            }
+            if id <= 3 { try copy.redraw(&layer, id: id, hole: copy.hidden(id), lama: lama) }
+            for p in 0..<(w * h) where layer[p * 4 + 3] > 250 { covered[p] = true }
+            copy.finish(&layer)
             let name = Splitter.names[id]
             let image = UIImage(cgImage: try makeImage(layer, w, h))
             let url = tmp.appendingPathComponent("\(name).png")
@@ -254,7 +405,8 @@ private struct Splitter {
         for c in 0..<4 { d.append(contentsOf: stride(from: c, to: px.count, by: 4).map { px[$0] }) }
         let psd = tmp.appendingPathComponent("character-layers.psd")
         try d.write(to: psd)
-        return (psd, parts)
+        let gaps = (0..<(w * h)).filter { copy.px[$0 * 4 + 3] > 250 && !covered[$0] }.count
+        return (psd, parts, gaps)
     }
 }
 
@@ -274,6 +426,7 @@ struct PartsStudioView: View {
     @State private var psd: URL?
     @State private var status = ""
     @State private var busy = false
+    @State private var sharpen = true
 
     var body: some View {
         ZStack {
@@ -290,6 +443,7 @@ struct PartsStudioView: View {
                         Button("Download models") { ask = true }.buttonStyle(.borderedProminent).disabled(busy)
                     } else {
                         if let s = source { Image(uiImage: s).resizable().scaledToFit().frame(maxHeight: 280) }
+                        Toggle("Upscale small images first", isOn: $sharpen).disabled(busy)
                         Button("Make Layers", action: make).buttonStyle(.borderedProminent).disabled(source == nil || busy)
                     }
                     if busy { ProgressView() }
@@ -339,11 +493,17 @@ struct PartsStudioView: View {
 
     func make() {
         guard let img = source else { return }
-        busy = true; parts = []; psd = nil; status = "Splitting and redrawing on your iPhone…"
+        busy = true; parts = []; psd = nil; status = "Upscaling, splitting and redrawing on your iPhone…"
+        let up = sharpen
         Task { @MainActor in
             do {
-                let (file, layers) = try await Task.detached(priority: .userInitiated) { try Splitter(img).run() }.value
-                psd = file; parts = layers; status = "\(layers.count) parts. Tap one to share it."
+                let (file, layers, gaps, note) = try await Task.detached(priority: .userInitiated) { () -> (URL, [PartLayer], Int, String) in
+                    var input = img, note = ""
+                    if up { do { input = try upscale(img) } catch { note = " Upscaler failed: \(error.localizedDescription)" } }
+                    let (file, layers, gaps) = try Splitter(input).run()
+                    return (file, layers, gaps, note)
+                }.value
+                psd = file; parts = layers; status = "\(layers.count) layers, \(gaps) uncovered pixels.\(note)"
             } catch { status = error.localizedDescription }
             busy = false
         }
