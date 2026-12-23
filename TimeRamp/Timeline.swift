@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Cubic-bezier value graph, same convention as CSS and Node Video: x = time through the piece, y = progress through the source.
 /// (x1, y1) and (x2, y2) are the two handles; the curve runs from (0, 0) to (1, 1).
-struct Ease: Equatable {
+struct Ease: Equatable, Codable {
     var x1: Double, y1: Double, x2: Double, y2: Double
     var wave: Int = 0          // 0 = cubic bezier (draggable handles), 1 = bounce, 2 = elastic (fixed shapes)
     static let linear = Ease(x1: 0.33, y1: 0.33, x2: 0.67, y2: 0.67)
@@ -39,8 +39,8 @@ struct Ease: Equatable {
 }
 
 /// One stretch of the edited clip, in output order. Positions are normalized source positions (0...1).
-struct Piece: Identifiable, Equatable {
-    enum Kind { case play, freeze }
+struct Piece: Identifiable, Equatable, Codable {
+    enum Kind: String, Codable { case play, freeze }
     var id = UUID()
     var kind: Kind
     var from: Double          // play: start position. freeze: the held position.
