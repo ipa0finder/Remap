@@ -1,9 +1,9 @@
 import SwiftUI
 
-struct Handle: Equatable { var dt: Double; var dv: Double }
+struct Handle: Equatable, Codable { var dt: Double; var dv: Double }
 
 /// t = normalized source time 0...1, v = log10(speed) in -1...1  (0.1x ... 10x)
-struct Keyframe: Identifiable, Equatable {
+struct Keyframe: Identifiable, Equatable, Codable {
     var id = UUID()
     var t: Double
     var v: Double
