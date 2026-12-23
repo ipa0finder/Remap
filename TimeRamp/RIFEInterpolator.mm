@@ -296,6 +296,10 @@ size_t ExpectedBinSize(const std::string& path, bool fp16) {
         } else if (type == "PReLU") {
             total += 4 * (size_t)g(0);
             continue;
+        } else if (type == "MemoryData") {      // RIFE 4.25 residual scales: raw float32, no tag
+            const size_t n = (size_t)std::max(g(0), 1L) * std::max(g(1), 1L) * std::max(g(11), 1L) * std::max(g(2), 1L);
+            total += 4 * n;
+            continue;
         } else {
             continue;
         }
@@ -331,6 +335,10 @@ BOOL FindModel(NSString *root, NSString *marker, NSString **paramOut, NSString *
             const unsigned long long sz = [[fm attributesOfItemAtPath:b error:nil] fileSize];
             if (sz == e16 || sz == e32) { *paramOut = p; *binOut = b; return YES; }
         }
+        // Same folder, same name, only slightly larger than counted: the pair belongs together.
+        NSString *pair = [[p stringByDeletingPathExtension] stringByAppendingPathExtension:@"bin"];
+        const unsigned long long got = [[fm attributesOfItemAtPath:pair error:nil] fileSize];
+        if (e16 > 0 && got >= e16 && got - e16 < 65536) { *paramOut = p; *binOut = pair; return YES; }
     }
     if (need) *detail = [NSString stringWithFormat:@"%@; .bin files in the app: %@", need, binList.length ? binList : @"none"];
     else *detail = [NSString stringWithFormat:@"no .param file for it (%lu .param files in the app)", (unsigned long)params.count];
@@ -580,7 +588,7 @@ bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, fl
         const BOOL gpu = useGPU && [RIFEInterpolator gpuAvailable];
         NSString *msg = nil;
         if (model == RIFEModelKindV4) {
-            msg = LoadNet(_flow, directory, @"in2", @"RIFE v4 model", gpu);
+            msg = LoadNet(_flow, directory, @"in2", @"RIFE 4.25 model", gpu);
         } else if (model == RIFEModelKindAnime) {
             msg = LoadNet(_flow, directory, @"input0", @"Anime flownet", gpu, gpu);
             if (!msg) msg = LoadNet(_ctx, directory, @"flow.1", @"Anime contextnet", gpu, gpu);
