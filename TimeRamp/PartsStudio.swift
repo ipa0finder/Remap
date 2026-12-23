@@ -591,6 +591,8 @@ private extension Data {
 
 // MARK: - Screen
 struct PartsStudioView: View {
+    var resume: UUID? = nil
+    @State private var projectID = UUID()
     let onClose: () -> Void
     @State private var ready = ModelStore.installed
     @State private var ask = false
@@ -624,6 +626,7 @@ struct PartsStudioView: View {
                     if !status.isEmpty { Text(status).font(.footnote).multilineTextAlignment(.center) }
                     if let f = psd {
                         ShareLink("Share layered PSD", item: f).buttonStyle(.bordered)
+                        Button("Save Project", action: save).buttonStyle(.bordered)
                         ShareLink("Share debug PNGs", items: (try? FileManager.default.contentsOfDirectory(at: FileManager.default.temporaryDirectory.appendingPathComponent("parts-debug"), includingPropertiesForKeys: nil)) ?? [])
                     }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 105))]) {
@@ -643,7 +646,7 @@ struct PartsStudioView: View {
             }
         }
         .foregroundColor(Color.primary).tint(.gray)
-        .onAppear { if !ready { ask = true } }
+        .onAppear { if let id = resume { restore(id) } else if !ready { ask = true } }
         .alert("Download Parts Studio?", isPresented: $ask) {
             Button("Proceed", action: download)
             Button("Cancel", role: .cancel, action: onClose)
@@ -656,6 +659,27 @@ struct PartsStudioView: View {
                 source = i; parts = []; psd = nil; status = ""
             }
         }
+    }
+
+    func restore(_ id: UUID) {
+        projectID = id
+        let dir = ProjectStore.folder(id)
+        source = UIImage(contentsOfFile: dir.appendingPathComponent("source.png").path)
+        psd = dir.appendingPathComponent("layers.psd")
+        let files = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "png" && $0.lastPathComponent.contains("-") }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        parts = files.compactMap { url in
+            UIImage(contentsOfFile: url.path).map { PartLayer(name: String(url.deletingPathExtension().lastPathComponent.dropFirst(3)), image: $0, url: url) }
+        }
+    }
+
+    func save() {
+        guard let img = source, let file = psd else { return }
+        do {
+            try ProjectStore.saveParts(projectID, source: img, psd: file, layers: parts.map { ($0.name, $0.url) })
+            status = "Project saved."
+        } catch { status = error.localizedDescription }
     }
 
     func download() {
@@ -680,7 +704,7 @@ struct PartsStudioView: View {
                     let (file, layers, gaps) = try Splitter(input).run()
                     return (file, layers, gaps, note)
                 }.value
-                psd = file; parts = layers; status = "\(layers.count) layers, \(gaps) uncovered pixels.\(note)"
+                projectID = UUID(); psd = file; parts = layers; save(); status = "\(layers.count) layers, \(gaps) uncovered pixels.\(note)"
             } catch { status = error.localizedDescription }
             busy = false
         }
