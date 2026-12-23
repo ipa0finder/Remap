@@ -20,11 +20,13 @@ struct HomeView: View {
     @State private var pick: PhotosPickerItem?
     @State private var editor = false
     @State private var parts = false
+    @State private var backgrounds = false
+    @AppStorage("lightMode") private var lightMode = false
     @State private var toast: String?
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            AppBackdrop()
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 8) {
                     header.padding(.horizontal, 12).padding(.bottom, 10)
@@ -52,11 +54,12 @@ struct HomeView: View {
             if let t = toast {
                 Text(t).font(.system(size: 14, weight: .medium))
                     .padding(.horizontal, 18).padding(.vertical, 11)
-                    .background(Color(white: 0.16), in: Capsule())
+                    .background(Theme.card, in: Capsule())
                     .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, 36)
                     .transition(.move(edge: .bottom).combined(with: .opacity)).zIndex(2)
             }
         }
+        .sheet(isPresented: $backgrounds) { BackgroundSheet() }
         .fullScreenCover(isPresented: $parts) { PartsStudioView(onClose: { parts = false }) }
         .onChange(of: pick) { item in
             Task { if let m = try? await item?.loadTransferable(type: Movie.self) { player.load(m.url); Haptic.thud() } }
@@ -70,16 +73,14 @@ struct HomeView: View {
                     .overlay(alignment: .topTrailing) { if player.hasVideo { Circle().fill(sky).frame(width: 7, height: 7).offset(x: 3, y: -2) } }
             }
             Spacer()
-            Text("TimeRamp").font(.system(size: 25, weight: .heavy)).italic()
-                .foregroundStyle(LinearGradient(colors: [.white, ice], startPoint: .leading, endPoint: .trailing))
+            Text("Chrome").font(.system(size: 25, weight: .heavy)).italic()
+                .foregroundStyle(LinearGradient(colors: [Color.primary, ice], startPoint: .leading, endPoint: .trailing))
             Spacer()
             HStack(spacing: 16) {
-                Image(systemName: "diamond.fill").font(.system(size: 17)).foregroundColor(ice)
-                ZStack {
-                    Image(systemName: "hexagon").font(.system(size: 24, weight: .light))
-                    Circle().stroke(lineWidth: 1.6).frame(width: 9, height: 9)
-                }.foregroundColor(ice)
-            }
+                Button { backgrounds = true } label: { Image(systemName: "photo.on.rectangle") }
+                Button { lightMode.toggle() } label: { Image(systemName: lightMode ? "moon.fill" : "sun.max.fill") }
+                    .accessibilityLabel(lightMode ? "Dark mode" : "Light mode")
+            }.font(.system(size: 19)).foregroundColor(ice)
         }
     }
 
@@ -91,7 +92,7 @@ struct HomeView: View {
                     TileArt(kind: t.kind).frame(width: g.size.width * 0.42, height: g.size.height * 0.8)
                         .position(x: g.size.width * 0.79, y: g.size.height * 0.56)
                 }
-                Text(t.title).font(.system(size: 14, weight: .medium)).foregroundColor(.white)
+                Text(t.title).font(.system(size: 14, weight: .medium)).foregroundColor(Color.primary)
                     .multilineTextAlignment(.leading).lineLimit(2)
                     .padding(.top, 11).padding(.leading, 12)
             }
@@ -104,7 +105,7 @@ struct HomeView: View {
 
     func sectionHeader(_ s: String) -> some View {
         HStack {
-            Text(s).font(.system(size: 21, weight: .bold)).foregroundColor(.white)
+            Text(s).font(.system(size: 21, weight: .bold)).foregroundColor(Color.primary)
             Spacer()
         }.padding(.horizontal, 12)
     }
@@ -151,14 +152,14 @@ struct PhotoCard: View {
                 Rectangle().fill(Color.white.opacity(0.7)).frame(width: 1)
                 HStack { tag("Before"); Spacer(); tag("After") }.padding(5)
             } else {
-                Image(systemName: "play.fill").font(.system(size: 10)).foregroundColor(.white)
+                Image(systemName: "play.fill").font(.system(size: 10)).foregroundColor(Color.primary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading).padding(7)
             }
         }
         .frame(width: w, height: h).clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
     }
     func tag(_ s: String) -> some View {
-        Text(s).font(.system(size: 9, weight: .semibold)).foregroundColor(.white)
+        Text(s).font(.system(size: 9, weight: .semibold)).foregroundColor(Color.primary)
             .padding(.horizontal, 5).padding(.vertical, 2).background(Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 2))
     }
 }
