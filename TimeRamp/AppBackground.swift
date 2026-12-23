@@ -19,7 +19,19 @@ enum Backgrounds {
             temp = out
             try unzip(url, to: out)
             let files = (fm.enumerator(at: out, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL }) ?? []
-            guard let best = (videos + images).compactMap({ ext in files.first { $0.pathExtension.lowercased() == ext } }).first else {
+            let pictures = files.filter { images.contains($0.pathExtension.lowercased()) }
+            let frames = Dictionary(grouping: pictures) { $0.deletingLastPathComponent() }.values.max { $0.count < $1.count } ?? []
+            let moving = (videos + ["gif"]).compactMap({ ext in files.first { $0.pathExtension.lowercased() == ext } }).first
+            if moving == nil && frames.count >= 8 {        // .ca wallpapers often ship numbered frames
+                let name = "bg-\(UUID().uuidString).frames"
+                try? fm.removeItem(at: dir)
+                let folder = dir.appendingPathComponent(name)
+                try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                for f in frames { try fm.copyItem(at: f, to: folder.appendingPathComponent(f.lastPathComponent)) }
+                return "file:" + name
+            }
+            func bytes(_ u: URL) -> Int { (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0 }
+            guard let best = moving ?? pictures.max(by: { bytes($0) < bytes($1) }) else {
                 throw CocoaError(.fileReadUnsupportedScheme, userInfo: [NSLocalizedDescriptionKey: "No video or picture in that pack"])
             }
             media = best
@@ -51,7 +63,7 @@ struct AppBackdrop: View {
                     let a = t.date.timeIntervalSinceReferenceDate / 6
                     ZStack {
                         Circle().fill(Theme.cyan).offset(x: 130 * cos(a), y: 220 * sin(a))
-                        Circle().fill(Color.purple).offset(x: -130 * cos(a * 0.7), y: -220 * sin(a * 0.7))
+                        Circle().fill(Color.gray).offset(x: -130 * cos(a * 0.7), y: -220 * sin(a * 0.7))
                     }.blur(radius: 90)
                 }
             } else if bg.hasPrefix("file:") {
@@ -86,7 +98,17 @@ private struct MediaView: UIViewRepresentable {
         }
         let view = UIImageView()
         view.contentMode = .scaleAspectFill; view.clipsToBounds = true
-        if url.pathExtension == "gif", let src = CGImageSourceCreateWithURL(url as CFURL, nil) {
+        if url.pathExtension == "frames" {
+            let all = ((try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? [])
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            let step = max(1, (all.count + 89) / 90)
+            let frames = stride(from: 0, to: all.count, by: step).compactMap {
+                CGImageSourceCreateWithURL(all[$0] as CFURL, nil).flatMap { src in
+                    CGImageSourceCreateThumbnailAtIndex(src, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 960] as CFDictionary)
+                }.map { UIImage(cgImage: $0) }
+            }
+            view.image = UIImage.animatedImage(with: frames, duration: Double(all.count) / 30)
+        } else if url.pathExtension == "gif", let src = CGImageSourceCreateWithURL(url as CFURL, nil) {
             let count = min(CGImageSourceGetCount(src), 90)
             let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 720] as CFDictionary
             let frames = (0..<count).compactMap { CGImageSourceCreateThumbnailAtIndex(src, $0, options).map { UIImage(cgImage: $0) } }
@@ -126,7 +148,7 @@ struct BackgroundSheet: View {
             .buttonStyle(.bordered).padding(20)
         }
         .presentationDetents([.medium, .large])
-        .fileImporter(isPresented: $files, allowedContentTypes: [.movie, .image, .zip, UTType(filenameExtension: "tendies") ?? .data]) { result in
+        .fileImporter(isPresented: $files, allowedContentTypes: [.item]) { result in
             guard case .success(let url) = result else { return }
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
