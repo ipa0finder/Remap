@@ -104,7 +104,7 @@ struct TwixtorPage: View {
                     .font(.system(size: 11)).opacity(0.55)
                 if curveOn && abs(t.hi - t.lo) < 0.02 && abs(t.hi - 1) < 0.02 {
                     Text("The curve shows no speed change. Pick a graph with Premade Graphs or drag a handle, then check this line again.")
-                        .font(.system(size: 11, weight: .semibold)).foregroundColor(.orange)
+                        .font(.system(size: 11, weight: .semibold)).foregroundColor(.gray)
                 }
             }
         }
