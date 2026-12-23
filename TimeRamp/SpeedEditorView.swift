@@ -28,7 +28,7 @@ struct SpeedEditorView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            AppBackdrop()
             // Header and transport stay pinned; everything between scrolls, so extra rows can never push the Export button off screen.
             VStack(spacing: 0) {
                 header.padding(.horizontal, 10).padding(.top, 2).padding(.bottom, 6)
@@ -156,7 +156,7 @@ struct SpeedEditorView: View {
             Text(name).font(.system(size: 13, weight: .semibold))
                 .padding(.horizontal, 12).padding(.vertical, 7)
                 .background(fill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .foregroundColor(.white)
+                .foregroundColor(Color.primary)
         }.buttonStyle(PressStyle())
     }
 
@@ -214,7 +214,7 @@ struct SpeedEditorView: View {
             }
         } label: {
             Text(c.text).font(.system(size: 11, weight: .semibold))
-                .foregroundColor(.white)
+                .foregroundColor(Color.primary)
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .background(fill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }.buttonStyle(PressStyle())
@@ -227,7 +227,7 @@ struct SpeedEditorView: View {
             Text("Time Remap").font(.system(size: 16, weight: .bold))
             Spacer()
             Button { player.pause(); Haptic.tap(); showExport = true } label: {
-                Text("Export").font(.system(size: 13, weight: .bold)).foregroundColor(.white)
+                Text("Export").font(.system(size: 13, weight: .bold)).foregroundColor(Color.primary)
                     .padding(.horizontal, 14).frame(height: 32)
                     .background(player.hasVideo ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.white.opacity(0.09)), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }.buttonStyle(PressStyle()).disabled(!player.hasVideo).opacity(player.hasVideo ? 1 : 0.4)
@@ -242,7 +242,7 @@ struct SpeedEditorView: View {
             }
             Button { Haptic.thud(); player.toggle() } label: {
                 Image(systemName: player.playing ? "pause.fill" : "play.fill")
-                    .font(.system(size: 16, weight: .bold)).foregroundColor(.white)
+                    .font(.system(size: 16, weight: .bold)).foregroundColor(Color.primary)
                     .frame(width: 58, height: 32)
                     .background(Theme.grad, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
@@ -254,7 +254,7 @@ struct SpeedEditorView: View {
 
     func toolButton(_ name: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: name).font(.system(size: 18, weight: .regular)).foregroundColor(.white)
+            Image(systemName: name).font(.system(size: 18, weight: .regular)).foregroundColor(Color.primary)
                 .frame(maxWidth: .infinity).frame(height: 32)
         }.buttonStyle(PressStyle()).opacity(enabled ? 1 : 0.35).disabled(!enabled)
     }
@@ -272,7 +272,7 @@ struct SpeedEditorView: View {
 
     func roundButton(_ name: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: name).font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
+            Image(systemName: name).font(.system(size: 15, weight: .semibold)).foregroundColor(Color.primary)
                 .frame(width: 34, height: 32).background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }.buttonStyle(PressStyle()).opacity(enabled ? 1 : 0.35).disabled(!enabled)
     }
