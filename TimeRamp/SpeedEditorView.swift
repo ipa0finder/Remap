@@ -168,7 +168,7 @@ struct SpeedEditorView: View {
             actionChip("Reverse", "arrow.left.arrow.right") { timeline.reverseSelected(orAt: p) }
             actionChip("Freeze", "snowflake") { timeline.freezeAction(at: p) }
             Rectangle().fill(Color.white.opacity(0.18)).frame(width: 1, height: 28)
-            actionChip("Delete", "trash", enabled: timeline.pieces.count > 1, tint: Color.red) { timeline.deleteSelected(orAt: p) }
+            actionChip("Delete", "trash", enabled: timeline.pieces.count > 1, tint: Color.gray) { timeline.deleteSelected(orAt: p) }
                 .frame(width: 96)
         }
     }
