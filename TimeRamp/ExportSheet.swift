@@ -9,10 +9,10 @@ struct ExportSheet: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                Color.black.ignoresSafeArea()
+                AppBackdrop()
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text("Export").font(.system(size: 22, weight: .bold)).foregroundColor(.white)
+                        Text("Export").font(.system(size: 22, weight: .bold)).foregroundColor(Color.primary)
                         Spacer()
                         Button("Close") { dismiss() }.foregroundColor(Theme.cyan)
                     }
@@ -40,11 +40,11 @@ struct ExportSheet: View {
 
     private func hubCard(_ title: String, _ sub: String, _ icon: String) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: icon).font(.system(size: 20, weight: .semibold)).foregroundColor(.white)
+            Image(systemName: icon).font(.system(size: 20, weight: .semibold)).foregroundColor(Color.primary)
                 .frame(width: 44, height: 44)
                 .background(Theme.grad, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.system(size: 17, weight: .bold)).foregroundColor(.white)
+                Text(title).font(.system(size: 17, weight: .bold)).foregroundColor(Color.primary)
                 Text(sub).font(.system(size: 12)).foregroundColor(.white.opacity(0.6)).multilineTextAlignment(.leading)
             }
             Spacer()
@@ -78,7 +78,7 @@ struct ExportToggle: View {
     var body: some View {
         Toggle(isOn: $isOn) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
+                Text(title).font(.system(size: 14, weight: .semibold)).foregroundColor(Color.primary)
                 Text(sub).font(.system(size: 11)).foregroundColor(.white.opacity(0.5))
             }
         }
@@ -120,7 +120,7 @@ struct ExportRunView: View {
                 }.buttonStyle(PressStyle())
             }
         }
-        .foregroundColor(.white)
+        .foregroundColor(Color.primary)
     }
 }
 
@@ -166,7 +166,7 @@ struct SegmentedChips<T: Hashable>: View {
                 } label: {
                     Text(option.0)
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.white)
+                        .foregroundColor(Color.primary)
                         .lineLimit(1).minimumScaleFactor(0.7)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 9)
@@ -214,7 +214,7 @@ struct JustExportButton: View {
             Haptic.thud(); armed = true
             job.start(url: url, curve: curve, timeline: timeline, options: opts)
         } label: {
-            Text("Just Export").font(.system(size: 16, weight: .bold)).foregroundColor(.white)
+            Text("Just Export").font(.system(size: 16, weight: .bold)).foregroundColor(Color.primary)
                 .frame(maxWidth: .infinity).padding(.vertical, 13)
                 .background(player.hasVideo ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.white.opacity(0.09)), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
