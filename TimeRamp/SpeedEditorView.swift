@@ -8,6 +8,7 @@ struct SpeedEditorView: View {
     @State private var selected: UUID?
     @State private var preset = 0
     @State private var showExport = false
+    @State private var saved = false
     @State private var graphBusy = false
     @State private var editMode = 0      // 0 = curve (value graph), 1 = speed graph
 
@@ -226,6 +227,10 @@ struct SpeedEditorView: View {
             Spacer()
             Text("Time Remap").font(.system(size: 16, weight: .bold))
             Spacer()
+            Button(saved ? "Saved" : "Save Project") {
+                saved = ProjectStore.saveRemap(player, curve, timeline); Haptic.tap()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { saved = false }
+            }.font(.system(size: 13, weight: .bold)).foregroundColor(Color.primary)
             Button { player.pause(); Haptic.tap(); showExport = true } label: {
                 Text("Export").font(.system(size: 13, weight: .bold)).foregroundColor(Color.primary)
                     .padding(.horizontal, 14).frame(height: 32)
