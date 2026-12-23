@@ -5,14 +5,6 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Join split model files
-        run: |
-          find Models -name '*.bin.001' | while read -r first; do
-            base="${first%.001}"
-            cat "$base".[0-9][0-9][0-9] > "$base"
-            rm -f "$base".[0-9][0-9][0-9]
-            ls -l "$base"
-          done
       - name: Fetch ncnn (Vulkan) and MoltenVK
         env:
           GH_TOKEN: ${{ github.token }}
@@ -35,6 +27,7 @@ jobs:
           echo "NCNN_INC_PARENT=$(dirname "$D")" >> "$GITHUB_ENV"
       - name: Fetch RIFE 4.25 (ncnn)
         run: |
+          mkdir -p Models/v4
           BASE=https://github.com/TNTwise/rife-ncnn-vulkan/raw/13338e38debe2e400b3eeecf6792312d01a692f9/models/rife-v4.25
           for f in flownet.param flownet.bin; do curl -fL --retry 3 -o "Models/v4/$f" "$BASE/$f"; done
           grep -q rife.Warp Models/v4/flownet.param
