@@ -614,11 +614,11 @@ struct PartsStudioView: View {
                         if ready { PhotosPicker("Choose image", selection: $pick, matching: .images).disabled(busy) }
                     }
                     if !ready {
-                        Button("Download models") { ask = true }.buttonStyle(.borderedProminent).disabled(busy)
+                        Button("Download models") { ask = true }.buttonStyle(.bordered).disabled(busy)
                     } else {
                         if let s = source { Image(uiImage: s).resizable().scaledToFit().frame(maxHeight: 280) }
                         Toggle("Upscale small images first", isOn: $sharpen).disabled(busy)
-                        Button("Make Layers", action: make).buttonStyle(.borderedProminent).disabled(source == nil || busy)
+                        Button("Make Layers", action: make).buttonStyle(.bordered).disabled(source == nil || busy)
                     }
                     if busy { ProgressView() }
                     if !status.isEmpty { Text(status).font(.footnote).multilineTextAlignment(.center) }
@@ -642,7 +642,7 @@ struct PartsStudioView: View {
                 .padding(14)
             }
         }
-        .foregroundColor(Color.primary).tint(.cyan)
+        .foregroundColor(Color.primary).tint(.gray)
         .onAppear { if !ready { ask = true } }
         .alert("Download Parts Studio?", isPresented: $ask) {
             Button("Proceed", action: download)
