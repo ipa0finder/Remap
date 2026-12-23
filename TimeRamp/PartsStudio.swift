@@ -279,26 +279,106 @@ private struct Splitter {
         return out
     }
 
-    /// Area of a lower layer that the layers above it cover.
-    func hidden(_ id: Int) -> [Bool] {
-        var hole = [Bool](repeating: false, count: w * h)
-        let face = box([3])
-        let fh = face.map { $0.3 - $0.1 } ?? h / 4
-        var grown: [(Int, Int)] = []
-        if id == 0 { grown = ring(0, max(12, fh / 12), [2, 3, 8]) }
-        if id == 1 { grown = ring(1, w / 20, [2, 3, 8]) }
-        if id == 2 { grown = ring(2, max(20, fh / 5), [3, 4, 5, 6, 7, 8]) }
-        if id == 3, let b = face {
-            for f in 4...8 { grown += ring(f, max(8, fh / 40), [3]) }
-            let top = Double(b.1) - Double(fh) * 0.45
-            let cx = Double(b.0 + b.2) / 2, cy = (top + Double(b.3)) / 2
-            let rx = max(1, Double(b.2 - b.0) / 2), ry = max(1, (Double(b.3) - top) / 2)
-            for p in 0..<(w * h) where part[p] > 3 {
-                let dx = (Double(p % w) - cx) / rx, dy = (Double(p / w) - cy) / ry
-                hole[p] = dx * dx + dy * dy <= 1
+    typealias Oval = (x: Double, y: Double, rx: Double, ry: Double)
+
+    func each(_ o: Oval, _ limit: Double, _ body: (Int, Double) -> Void) {
+        for y in stride(from: max(0, Int(o.y - o.ry * limit)), through: min(h - 1, Int(o.y + o.ry * limit)), by: 1) {
+            for x in stride(from: max(0, Int(o.x - o.rx * limit)), through: min(w - 1, Int(o.x + o.rx * limit)), by: 1) {
+                let a = (Double(x) - o.x) / o.rx, b = (Double(y) - o.y) / o.ry
+                let d = (a * a + b * b).squareRoot()
+                if d <= limit { body(y * w + x, d) }
             }
         }
-        for (p, _) in grown { hole[p] = true }
+    }
+
+    /// Feature regions: from the parser when it found them, otherwise placed from face and eye positions.
+    func features() -> [Int: [Oval]] {
+        guard let b = box([3, 4, 5, 6, 7]) else { return [:] }
+        let fw = Double(b.2 - b.0 + 1), fh = Double(b.3 - b.1 + 1), mid = Double(b.0 + b.2) / 2, top = Double(b.1)
+        func found(_ id: Int, _ keep: (Double) -> Bool) -> Oval? {
+            var x0 = w, y0 = h, x1 = -1, y1 = -1
+            for p in 0..<(w * h) where part[p] == id && keep(Double(p % w)) {
+                x0 = min(x0, p % w); x1 = max(x1, p % w); y0 = min(y0, p / w); y1 = max(y1, p / w)
+            }
+            guard x1 >= 0, Double(x1 - x0) > fw * 0.05 else { return nil }
+            return (Double(x0 + x1) / 2, Double(y0 + y1) / 2, max(fw * 0.1, Double(x1 - x0) * 0.65), max(fh * 0.07, Double(y1 - y0) * 0.7))
+        }
+        let left: Oval = found(6, { $0 < mid }) ?? (mid - fw * 0.22, top + fh * 0.5, fw * 0.15, fh * 0.1)
+        let right: Oval = found(6, { $0 >= mid }) ?? (mid + fw * 0.22, top + fh * 0.5, fw * 0.15, fh * 0.1)
+        let brows: [Oval] = [left, right].map { e -> Oval in (e.x, e.y - e.ry * 1.35, e.rx, max(fh * 0.055, e.ry * 0.45)) }
+        let mouth: Oval = found(4, { _ in true }) ?? (mid, top + fh * 0.82, fw * 0.14, fh * 0.07)
+        let ey = (left.y + right.y) / 2
+        let nose: Oval = ((left.x + right.x) / 2, ey + (mouth.y - ey) * 0.55, fw * 0.08, fh * 0.09)
+        return [4: [mouth], 5: [nose], 6: [left, right], 7: brows]
+    }
+
+    /// Convex outline of the given layers, used as the full shape of a partly hidden one.
+    func hull(_ ids: Set<Int>) -> [Bool] {
+        typealias P = (x: Int, y: Int)
+        var points: [P] = [], mask = [Bool](repeating: false, count: w * h)
+        for y in 0..<h {
+            let row = (0..<w).filter { ids.contains(part[y * w + $0]) }
+            if let a = row.first, let b = row.last { points.append((a, y)); points.append((b, y)) }
+        }
+        guard points.count > 2 else { return mask }
+        points.sort { $0.x != $1.x ? $0.x < $1.x : $0.y < $1.y }
+        func chain(_ list: [P]) -> [P] {
+            var c: [P] = []
+            for p in list {
+                while c.count > 1 {
+                    let a = c[c.count - 2], b = c[c.count - 1]
+                    if (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) > 0 { break }
+                    c.removeLast()
+                }
+                c.append(p)
+            }
+            return Array(c.dropLast())
+        }
+        let poly = chain(points) + chain(points.reversed())
+        var lo = [Int](repeating: w, count: h), hi = [Int](repeating: -1, count: h)
+        for i in poly.indices {
+            let a = poly[i], b = poly[(i + 1) % poly.count]
+            for y in min(a.y, b.y)...max(a.y, b.y) {
+                let x = a.y == b.y ? a.x : a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y)
+                let other = a.y == b.y ? b.x : x
+                lo[y] = min(lo[y], x, other); hi[y] = max(hi[y], x, other)
+            }
+        }
+        for y in 0..<h { for x in stride(from: lo[y], through: hi[y], by: 1) { mask[y * w + x] = true } }
+        return mask
+    }
+
+    /// Area of a lower layer that LaMa must repaint.
+    func hidden(_ id: Int, _ ovals: [Int: [Oval]]) -> [Bool] {
+        var hole = [Bool](repeating: false, count: w * h)
+        if id <= 1 {                                  // whole head silhouette / whole torso
+            let shape = hull(id == 0 ? [0, 8] : [1, 2])
+            for p in 0..<(w * h) where shape[p] && part[p] > id { hole[p] = true }
+        }
+        if id == 2 {
+            let height = box([3]).map { $0.3 - $0.1 } ?? h / 4
+            for (p, _) in ring(2, max(20, height / 4), [3, 4, 5, 6, 7, 8]) { hole[p] = true }
+        }
+        guard id == 3, let b = box([3]) else { return hole }
+        let height = Double(b.3 - b.1), top = Double(b.1) - height * 0.45
+        let face: Oval = (Double(b.0 + b.2) / 2, (top + Double(b.3)) / 2, max(1, Double(b.2 - b.0) / 2), max(1, (Double(b.3) - top) / 2))
+        each(face, 1) { p, _ in if part[p] > 3 { hole[p] = true } }
+        // Leftover ink inside the face (lashes, brow and nose lines) is masked too
+        let skin = (0..<3).map { c -> Int in
+            let v = (0..<(w * h)).filter { part[$0] == 3 }.map { Int(px[$0 * 4 + c]) }.sorted()
+            return v.isEmpty ? 0 : v[v.count / 2]
+        }
+        let r = max(2, w / 300)
+        each(face, 0.8) { p, _ in
+            guard part[p] == 3, (0..<3).reduce(0, { $0 + abs(Int(px[p * 4 + $1]) - skin[$1]) }) > 80 else { return }
+            for dy in -r...r {
+                for dx in -r...r {
+                    let n = p + dy * w + dx
+                    if n >= 0 && n < w * h && part[n] >= 3 { hole[n] = true }
+                }
+            }
+        }
+        for o in ovals.values.joined() { each(o, 1.3) { p, _ in if part[p] >= 3 { hole[p] = true } } }
         return hole
     }
 
@@ -327,7 +407,7 @@ private struct Splitter {
         var x0 = w, y0 = h, x1 = 0, y1 = 0, sum = [0, 0, 0], count = 0
         for p in 0..<(w * h) where part[p] == id || hole[p] {
             x0 = min(x0, p % w); x1 = max(x1, p % w); y0 = min(y0, p / w); y1 = max(y1, p / w)
-            if part[p] == id { for c in 0..<3 { sum[c] += Int(px[p * 4 + c]) }; count += 1 }
+            if part[p] == id && !hole[p] { for c in 0..<3 { sum[c] += Int(px[p * 4 + c]) }; count += 1 }
         }
         guard count > 0, hole.contains(true) else { return }
         let side = max(x1 - x0, y1 - y0) * 11 / 10 + 8
@@ -337,7 +417,7 @@ private struct Splitter {
             for i in 0..<800 {
                 let x = ox + i * side / 800, y = oy + j * side / 800, q = j * 800 + i
                 let p = x >= 0 && y >= 0 && x < w && y < h ? y * w + x : -1
-                for c in 0..<3 { img[q * 4 + c] = p >= 0 && part[p] == id ? px[p * 4 + c] : UInt8(sum[c] / count) }
+                for c in 0..<3 { img[q * 4 + c] = p >= 0 && part[p] == id && !hole[p] ? px[p * 4 + c] : UInt8(sum[c] / count) }
                 if p >= 0 && hole[p] { mask[q] = 255 }
             }
         }
@@ -363,6 +443,7 @@ private struct Splitter {
         let config = MLModelConfiguration(); config.computeUnits = .cpuAndGPU
         try copy.split(try MLModel(contentsOf: ModelStore.compiled("Parts"), configuration: config))
         let lama = try MLModel(contentsOf: ModelStore.compiled("LaMa"), configuration: config)
+        let ovals = copy.features()
         var parts: [PartLayer] = [], records = Data(), planes = Data()
         let tmp = FileManager.default.temporaryDirectory
         for id in 0..<Splitter.names.count {
@@ -370,14 +451,23 @@ private struct Splitter {
             for p in 0..<(w * h) where copy.part[p] == id {
                 for c in 0..<4 { layer[p * 4 + c] = copy.px[p * 4 + c] }
             }
-            if (4...7).contains(id) {            // padded, feathered facial features
-                let pad = max(6, w / (id == 5 ? 90 : 180))
-                for (p, d) in copy.ring(id, pad, [3]) {
-                    for c in 0..<3 { layer[p * 4 + c] = copy.px[p * 4 + c] }
-                    layer[p * 4 + 3] = UInt8(Int(copy.px[p * 4 + 3]) * (pad - d) / (pad + 1))
+            if let list = ovals[id] {            // feathered feature region, never left empty
+                layer = [UInt8](repeating: 0, count: w * h * 4)
+                var taken = 0
+                for avoidHair in [true, false] where taken < 20 {
+                    for o in list {
+                        copy.each(o, 1.15) { p, d in
+                            if avoidHair && (copy.part[p] == 0 || copy.part[p] == 8) { return }
+                            let a = Int(Double(copy.px[p * 4 + 3]) * min(1, (1.15 - d) / 0.3))
+                            if a > 0 {
+                                for c in 0..<3 { layer[p * 4 + c] = copy.px[p * 4 + c] }
+                                layer[p * 4 + 3] = UInt8(a); taken += 1
+                            }
+                        }
+                    }
                 }
             }
-            if id <= 3 { try copy.redraw(&layer, id: id, hole: copy.hidden(id), lama: lama) }
+            if id <= 3 { try copy.redraw(&layer, id: id, hole: copy.hidden(id, ovals), lama: lama) }
             for p in 0..<(w * h) where layer[p * 4 + 3] > 250 { covered[p] = true }
             copy.finish(&layer)
             let name = Splitter.names[id]
