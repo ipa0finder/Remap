@@ -6,7 +6,7 @@ import CoreImage
 import Compression
 import os
 
-private func unzip(_ url: URL, to dir: URL) throws {
+func unzip(_ url: URL, to dir: URL) throws {
     let d = [UInt8](try Data(contentsOf: url))
     func le(_ o: Int, _ n: Int) -> Int { (0..<n).reduce(0) { $0 | Int(d[o + $1]) << (8 * $1) } }
     guard d.count > 22, let end = stride(from: d.count - 22, through: 0, by: -1).first(where: { le($0, 4) == 0x06054b50 }) else { throw Failure("Bad zip") }
@@ -73,8 +73,8 @@ private struct Failure: LocalizedError {
 
 // MARK: - Model download (runs once, then everything is offline)
 private enum ModelStore {
-    static let sizeText = "about 0.24 GB"
-    static let models = [("Parts", "VioletXF/manga-character-parts-coreml"), ("LaMa", "singletonstudio/LaMa-CoreML")]
+    static let sizeText = "about 0.34 GB"
+    static let models: [(String, String)] = [("Parts", "VioletXF/manga-character-parts-coreml"), ("LaMa", "singletonstudio/LaMa-CoreML")] + ["ImageEncoder", "PromptEncoder", "MaskDecoder"].map { ("SAM2_1Small\($0)FLOAT16", "apple/coreml-sam2.1-small") }
     static var dir: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("PartsModels") }
     static func compiled(_ n: String) -> URL { dir.appendingPathComponent("\(n).mlmodelc") }
     static var installed: Bool { (models.map { $0.0 } + ["Upscale"]).allSatisfy { FileManager.default.fileExists(atPath: compiled($0).path) } }
@@ -430,6 +430,7 @@ private struct Splitter {
         var out = [UInt8](repeating: 0, count: 800 * 800 * 4)
         CIContext().render(CIImage(cvPixelBuffer: buffer), toBitmap: &out, rowBytes: 3200,
                            bounds: CGRect(x: 0, y: 0, width: 800, height: 800), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        try UIImage(cgImage: try makeImage(out, 800, 800)).pngData()?.write(to: debugDir.appendingPathComponent("\(id)-3-lama-output.png"))
         for p in 0..<(w * h) where hole[p] {
             let i = min(799, max(0, (p % w - ox) * 800 / side)), j = min(799, max(0, (p / w - oy) * 800 / side))
             for c in 0..<3 { layer[p * 4 + c] = out[(j * 800 + i) * 4 + c] }
@@ -437,16 +438,88 @@ private struct Splitter {
         }
     }
 
+    var debugDir: URL { FileManager.default.temporaryDirectory.appendingPathComponent("parts-debug") }
+    func debugMask(_ m: [Bool], _ name: String) throws {
+        let image = UIImage(cgImage: try makeImage(m.map { $0 ? 255 : 0 }, w, h, gray: true))
+        try image.pngData()?.write(to: debugDir.appendingPathComponent(name + ".png"))
+    }
+
+    private func load(_ name: String) throws -> MLModel {
+        let c = MLModelConfiguration(); c.computeUnits = .all
+        return try MLModel(contentsOf: ModelStore.compiled(name), configuration: c)
+    }
+
+    /// SAM 2.1 box prompts. The encoder is released before the small prompt and mask models load.
+    func samMasks(_ boxes: [Oval]) throws -> [[Bool]] {
+        var opaque = px
+        for i in stride(from: 3, to: opaque.count, by: 4) { opaque[i] = 255 }
+        let picture = try makeImage(opaque, w, h)
+        let image: MLFeatureProvider = try autoreleasepool {
+            let encoder = try load("SAM2_1SmallImageEncoderFLOAT16")
+            guard let c = encoder.modelDescription.inputDescriptionsByName["image"]?.imageConstraint else { throw Failure("SAM encoder input") }
+            let value = try MLFeatureValue(cgImage: picture, constraint: c, options: [.cropAndScale: VNImageCropAndScaleOption.scaleFill.rawValue])
+            return try encoder.prediction(from: MLDictionaryFeatureProvider(dictionary: ["image": value]))
+        }
+        let prompter = try load("SAM2_1SmallPromptEncoderFLOAT16"), decoder = try load("SAM2_1SmallMaskDecoderFLOAT16")
+        return try boxes.map { o -> [Bool] in
+            let points = try MLMultiArray(shape: [1, 2, 2], dataType: .float32), labels = try MLMultiArray(shape: [1, 2], dataType: .int32)
+            let xy = [(o.x - o.rx) / Double(w), (o.y - o.ry) / Double(h), (o.x + o.rx) / Double(w), (o.y + o.ry) / Double(h)]
+            for i in 0..<4 { points[i] = NSNumber(value: xy[i] * 1024) }
+            labels[0] = 2; labels[1] = 3
+            let prompt = try prompter.prediction(from: MLDictionaryFeatureProvider(dictionary: ["points": points, "labels": labels]))
+            var feed: [String: Any] = [:]
+            for key in decoder.modelDescription.inputDescriptionsByName.keys {
+                let stem = ["sparse", "dense"].first { key.contains($0) }
+                let source = stem.map { s in prompt.featureNames.first { $0.contains(s) } ?? key }
+                guard let v = source.map({ prompt.featureValue(for: $0) }) ?? image.featureValue(for: key) else { throw Failure("SAM input \(key)") }
+                feed[key] = v
+            }
+            let out = try decoder.prediction(from: MLDictionaryFeatureProvider(dictionary: feed))
+            guard let masks = out.featureValue(for: "low_res_masks")?.multiArrayValue,
+                  let scores = out.featureValue(for: "scores")?.multiArrayValue else { throw Failure("SAM output") }
+            let best = (0..<3).max { scores[$0].floatValue < scores[$1].floatValue } ?? 0
+            let low = (0..<65536).map { masks[[0, best, $0 / 256, $0 % 256] as [NSNumber]].floatValue > 0 }
+            return (0..<(w * h)).map { low[($0 / w) * 256 / h * 256 + ($0 % w) * 256 / w] }
+        }
+    }
+
     func run() throws -> (URL, [PartLayer], Int) {
         var covered = [Bool](repeating: false, count: w * h)
         var copy = self
-        let config = MLModelConfiguration(); config.computeUnits = .cpuAndGPU
-        try copy.split(try MLModel(contentsOf: ModelStore.compiled("Parts"), configuration: config))
-        let lama = try MLModel(contentsOf: ModelStore.compiled("LaMa"), configuration: config)
-        let ovals = copy.features()
+        try? FileManager.default.removeItem(at: debugDir)
+        try FileManager.default.createDirectory(at: debugDir, withIntermediateDirectories: true)
+        try autoreleasepool { try copy.split(try load("Parts")) }
+        var ovals = copy.features(), names = Splitter.names, sharp: [Int: [Bool]] = [:]
+        var dropped: [Oval] = []
+        let flat: [(Int, Oval)] = (4...7).flatMap { id in (ovals[id] ?? []).map { (id, $0) } }
+        let masks = try autoreleasepool { try copy.samMasks(flat.map { $0.1 }) }
+        for (i, item) in flat.enumerated() {
+            let (id, o) = item
+            var inside: [Int] = [], area = 0
+            copy.each(o, 1.15) { p, _ in area += 1; if masks[i][p] { inside.append(p) } }
+            if inside.count * 4 > area * 3 { continue }          // SAM took the whole patch: keep the soft oval
+            var m = sharp[id] ?? [Bool](repeating: false, count: w * h)
+            for p in inside { m[p] = true }
+            sharp[id] = m
+        }
+        // Rigging groups instead of 1-2 px layers
+        let faceArea = max(1, copy.part.filter { $0 == 3 }.count)
+        if let m = sharp[5], m.filter({ $0 }).count < faceArea / 400 {
+            dropped = ovals[5] ?? []; ovals[5] = nil; sharp[5] = nil
+            for p in 0..<(w * h) where copy.part[p] == 5 { copy.part[p] = 3 }
+        }
+        if let m = sharp[7], m.filter({ $0 }).count < faceArea / 300 {
+            ovals[6] = (ovals[6] ?? []) + (ovals[7] ?? []); ovals[7] = nil; sharp[6] = nil; sharp[7] = nil; names[6] = "Eyes and Brows"
+            for p in 0..<(w * h) where copy.part[p] == 7 { copy.part[p] = 6 }
+        }
+        if copy.part.filter({ $0 == 0 }).count < faceArea / 20 {
+            names[8] = "Hair"
+            for p in 0..<(w * h) where copy.part[p] == 0 { copy.part[p] = 8 }
+        }
+        let lama = try load("LaMa")                              // SAM is gone by now
         var parts: [PartLayer] = [], records = Data(), planes = Data()
         let tmp = FileManager.default.temporaryDirectory
-        for id in 0..<Splitter.names.count {
+        for id in 0..<names.count where !(id == 5 && !dropped.isEmpty) && !(id == 7 && ovals[7] == nil && names[6] != "Eyes") {
             var layer = [UInt8](repeating: 0, count: w * h * 4)
             for p in 0..<(w * h) where copy.part[p] == id {
                 for c in 0..<4 { layer[p * 4 + c] = copy.px[p * 4 + c] }
@@ -458,6 +531,7 @@ private struct Splitter {
                     for o in list {
                         copy.each(o, 1.15) { p, d in
                             if avoidHair && (copy.part[p] == 0 || copy.part[p] == 8) { return }
+                            if let m = sharp[id], !m[p] { return }
                             let a = Int(Double(copy.px[p * 4 + 3]) * min(1, (1.15 - d) / 0.3))
                             if a > 0 {
                                 for c in 0..<3 { layer[p * 4 + c] = copy.px[p * 4 + c] }
@@ -467,10 +541,20 @@ private struct Splitter {
                     }
                 }
             }
-            if id <= 3 { try copy.redraw(&layer, id: id, hole: copy.hidden(id, ovals), lama: lama) }
+            if id <= 3 {
+                var raw = copy.hidden(id, ovals)
+                if id == 3 { for o in dropped { copy.each(o, 1.3) { p, _ in raw[p] = false } } }
+                var wide = raw
+                for _ in 0..<4 {
+                    let last = wide
+                    for p in 0..<(w * h) where !last[p] && copy.part[p] > id && copy.around(p).contains(where: { last[$0] }) { wide[p] = true }
+                }
+                try copy.debugMask(raw, "\(id)-1-raw-mask"); try copy.debugMask(wide, "\(id)-2-dilated-mask")
+                try copy.redraw(&layer, id: id, hole: wide, lama: lama)
+            }
             for p in 0..<(w * h) where layer[p * 4 + 3] > 250 { covered[p] = true }
             copy.finish(&layer)
-            let name = Splitter.names[id]
+            let name = names[id]
             let image = UIImage(cgImage: try makeImage(layer, w, h))
             let url = tmp.appendingPathComponent("\(name).png")
             try image.pngData()?.write(to: url)
@@ -520,7 +604,7 @@ struct PartsStudioView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            AppBackdrop()
             ScrollView {
                 VStack(spacing: 12) {
                     HStack {
@@ -538,7 +622,10 @@ struct PartsStudioView: View {
                     }
                     if busy { ProgressView() }
                     if !status.isEmpty { Text(status).font(.footnote).multilineTextAlignment(.center) }
-                    if let f = psd { ShareLink("Share layered PSD", item: f).buttonStyle(.bordered) }
+                    if let f = psd {
+                        ShareLink("Share layered PSD", item: f).buttonStyle(.bordered)
+                        ShareLink("Share debug PNGs", items: (try? FileManager.default.contentsOfDirectory(at: FileManager.default.temporaryDirectory.appendingPathComponent("parts-debug"), includingPropertiesForKeys: nil)) ?? [])
+                    }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 105))]) {
                         ForEach(parts) { p in
                             ShareLink(item: p.url) {
@@ -547,7 +634,7 @@ struct PartsStudioView: View {
                                     Text(p.name).font(.caption).lineLimit(1)
                                 }
                                 .padding(6).frame(maxWidth: .infinity)
-                                .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 8))
+                                .background(Theme.card, in: RoundedRectangle(cornerRadius: 8))
                             }
                         }
                     }
@@ -555,7 +642,7 @@ struct PartsStudioView: View {
                 .padding(14)
             }
         }
-        .foregroundColor(.white).tint(.cyan)
+        .foregroundColor(Color.primary).tint(.cyan)
         .onAppear { if !ready { ask = true } }
         .alert("Download Parts Studio?", isPresented: $ask) {
             Button("Proceed", action: download)
