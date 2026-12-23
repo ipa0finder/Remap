@@ -27,9 +27,9 @@ let premadeGraphs: [Ease] = [
 
 private enum NV {
     static let orange = Color(red: 1.0, green: 0.62, blue: 0.10)     // playhead, same family as the speed graph's
-    static let well = Color.white.opacity(0.08)
-    static let track = Color(white: 0.06)
-    static let panel = Color(white: 0.145)
+    static let well = Color.primary.opacity(0.08)
+    static let track = Theme.card
+    static let panel = Theme.card
 }
 
 private func timecode(_ seconds: Double) -> String {
@@ -63,10 +63,10 @@ private struct PresetIcon: View {
                 let pt = CGPoint(x: pad + CGFloat(x) * (size.width - 2 * pad), y: size.height - pad - CGFloat(y) * (size.height - 2 * pad))
                 if k == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
             }
-            let ink: Color = on ? Theme.cyan : Color.white.opacity(0.85)
+            let ink: Color = on ? Theme.cyan : Color.primary.opacity(0.85)
             ctx.stroke(path, with: .color(ink), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
         }
-        .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(on ? Color.white.opacity(0.08) : Color.clear))
+        .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(on ? Color.primary.opacity(0.08) : Color.clear))
         .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).stroke(on ? Theme.cyan : Color.clear, lineWidth: 1.5))
     }
 }
@@ -82,7 +82,7 @@ private struct GraphCard: View {
                 let pad: CGFloat = 8
                 let box = CGRect(x: pad, y: pad, width: size.width - 2 * pad, height: size.height - 2 * pad)
                 ctx.fill(Path(roundedRect: box, cornerRadius: 4), with: .color(Color.black.opacity(0.45)))
-                ctx.stroke(Path(roundedRect: box, cornerRadius: 4), with: .color(Color.white.opacity(0.18)), lineWidth: 1)
+                ctx.stroke(Path(roundedRect: box, cornerRadius: 4), with: .color(Color.primary.opacity(0.18)), lineWidth: 1)
                 func pt(_ x: Double, _ y: Double) -> CGPoint {
                     CGPoint(x: box.minX + CGFloat(x) * box.width, y: box.maxY - CGFloat(y) * box.height)
                 }
@@ -100,19 +100,19 @@ private struct GraphCard: View {
                     Gradient(colors: [Theme.cyan, Theme.blue]), startPoint: pt(0, 0), endPoint: pt(1, 1))
                 ctx.stroke(curve, with: shade, style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
                 for hp in [pt(ease.x1, ease.y1), pt(ease.x2, ease.y2)] {
-                    ctx.fill(Path(ellipseIn: CGRect(x: hp.x - 3, y: hp.y - 3, width: 6, height: 6)), with: .color(Color.white))
+                    ctx.fill(Path(ellipseIn: CGRect(x: hp.x - 3, y: hp.y - 3, width: 6, height: 6)), with: .color(Color.primary))
                 }
             }
             .frame(height: 88)
             VStack(spacing: 1) {
-                Text("Graph \(number)").font(.system(size: 12, weight: .bold)).foregroundColor(.white)
+                Text("Graph \(number)").font(.system(size: 12, weight: .bold)).foregroundColor(Color.primary)
                 Text(String(format: "%.2f, %.2f, %.2f, %.2f", ease.x1, ease.y1, ease.x2, ease.y2))
-                    .font(.system(size: 10, weight: .medium)).monospacedDigit().foregroundColor(Color.white.opacity(0.55))
+                    .font(.system(size: 10, weight: .medium)).monospacedDigit().foregroundColor(Color.primary.opacity(0.55))
             }
         }
         .padding(6)
         .frame(maxWidth: .infinity)
-        .background(Color.white.opacity(on ? 0.12 : 0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .background(Color.primary.opacity(on ? 0.12 : 0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(on ? Theme.cyan : Color.clear, lineWidth: 1.5))
     }
 }
@@ -126,13 +126,13 @@ struct PremadeGraphsView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            AppBackdrop()
             VStack(spacing: 0) {
                 bar
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 10) {
                         Text("Tap a graph to put it on the Curve Editor.")
-                            .font(.system(size: 12, weight: .medium)).foregroundColor(Color.white.opacity(0.55))
+                            .font(.system(size: 12, weight: .medium)).foregroundColor(Color.primary.opacity(0.55))
                             .frame(maxWidth: .infinity, alignment: .leading)
                         LazyVGrid(columns: columns, spacing: 8) {
                             ForEach(premadeGraphs.indices, id: \.self) { i in
@@ -149,10 +149,10 @@ struct PremadeGraphsView: View {
     private var bar: some View {
         HStack(spacing: 8) {
             Button { Haptic.tap(); onBack() } label: {
-                Image(systemName: "arrow.left").font(.system(size: 17, weight: .semibold)).foregroundColor(.white)
+                Image(systemName: "arrow.left").font(.system(size: 17, weight: .semibold)).foregroundColor(Color.primary)
                     .frame(width: 40, height: 34)
             }.buttonStyle(PressStyle())
-            Text("Premade Graphs").font(.system(size: 17, weight: .bold)).foregroundColor(.white)
+            Text("Premade Graphs").font(.system(size: 17, weight: .bold)).foregroundColor(Color.primary)
             Spacer()
         }
         .padding(.horizontal, 4).padding(.vertical, 4)
@@ -220,7 +220,7 @@ struct CurveEditorView: View {
 
     private func barIcon(_ name: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: name).font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
+            Image(systemName: name).font(.system(size: 16, weight: .semibold)).foregroundColor(Color.primary)
                 .frame(width: 38, height: 30)
         }
         .buttonStyle(PressStyle()).opacity(enabled ? 1 : 0.4).disabled(!enabled)
@@ -229,7 +229,7 @@ struct CurveEditorView: View {
     private var titleBar: some View {
         HStack(spacing: 0) {
             barIcon("arrow.left") { Haptic.tap(); onBack() }
-            Text("Curve Editor").font(.system(size: 16, weight: .bold)).foregroundColor(.white)
+            Text("Curve Editor").font(.system(size: 16, weight: .bold)).foregroundColor(Color.primary)
             Spacer()
             barIcon("arrow.uturn.backward", enabled: timeline.undoCount > 0) { Haptic.tap(); timeline.undo() }
             barIcon("arrow.uturn.forward", enabled: timeline.redoCount > 0) { Haptic.tap(); timeline.redo() }
@@ -248,9 +248,9 @@ struct CurveEditorView: View {
     }
 
     private func squareButton(_ name: String, on: Bool = true, action: @escaping () -> Void) -> some View {
-        let fill: AnyShapeStyle = on ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.white.opacity(0.14))
+        let fill: AnyShapeStyle = on ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.primary.opacity(0.14))
         return Button(action: action) {
-            Image(systemName: name).font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
+            Image(systemName: name).font(.system(size: 16, weight: .semibold)).foregroundColor(Color.primary)
                 .frame(width: cell, height: cell)
                 .background(fill)
         }.buttonStyle(PressStyle())
@@ -260,11 +260,11 @@ struct CurveEditorView: View {
         HStack(spacing: 0) {
             squareButton("timer", on: piece?.ease != nil) { toggleCurve() }
             HStack(spacing: 10) {
-                Image(systemName: "chart.xyaxis.line").font(.system(size: 14, weight: .semibold)).foregroundColor(Color.white.opacity(0.7))
-                Text("Time Remap").font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
+                Image(systemName: "chart.xyaxis.line").font(.system(size: 14, weight: .semibold)).foregroundColor(Color.primary.opacity(0.7))
+                Text("Time Remap").font(.system(size: 14, weight: .semibold)).foregroundColor(Color.primary)
                 Spacer()
                 Text(String(format: "%.2f×", player.speedNow))
-                    .font(.system(size: 12, weight: .semibold)).monospacedDigit().foregroundColor(Color.white.opacity(0.6))
+                    .font(.system(size: 12, weight: .semibold)).monospacedDigit().foregroundColor(Color.primary.opacity(0.6))
                 Text(timecode(player.progress * player.duration))
                     .font(.system(size: 14, weight: .semibold)).monospacedDigit().foregroundStyle(Theme.grad)
             }
@@ -275,9 +275,9 @@ struct CurveEditorView: View {
 
     private func stepButton(_ title: String, _ delta: Int) -> some View {
         Button { Haptic.tap(); player.stepFrame(delta) } label: {
-            Text(title).font(.system(size: 12, weight: .bold)).foregroundColor(.white)
+            Text(title).font(.system(size: 12, weight: .bold)).foregroundColor(Color.primary)
                 .frame(width: 46, height: 28)
-                .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .background(Color.primary.opacity(0.1), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
         }.buttonStyle(PressStyle())
     }
 
@@ -292,7 +292,7 @@ struct CurveEditorView: View {
             Spacer(minLength: 0)
             stepButton("+1f", 1)
         }
-        .font(.system(size: 11, weight: .semibold)).monospacedDigit().foregroundColor(Color.white.opacity(0.8))
+        .font(.system(size: 11, weight: .semibold)).monospacedDigit().foregroundColor(Color.primary.opacity(0.8))
         .padding(.horizontal, 8).frame(height: cell).background(NV.track)
     }
 
@@ -313,7 +313,7 @@ struct CurveEditorView: View {
     private func diamond(active: Bool) -> some View {
         let fill: AnyShapeStyle = active ? AnyShapeStyle(Theme.grad) : AnyShapeStyle(Color.clear)
         return Rectangle().fill(fill)
-            .overlay(Rectangle().stroke(Color.white.opacity(active ? 0 : 0.55), lineWidth: 1.2))
+            .overlay(Rectangle().stroke(Color.primary.opacity(active ? 0 : 0.55), lineWidth: 1.2))
             .frame(width: 10, height: 10).rotationEffect(.degrees(45))
     }
 
@@ -328,8 +328,8 @@ struct CurveEditorView: View {
                     Path { p in
                         p.move(to: CGPoint(x: plotX(0, W) - cell, y: 17))
                         p.addLine(to: CGPoint(x: plotX(1, W) - cell, y: 17))
-                    }.stroke(Color.white.opacity(0.5), style: StrokeStyle(lineWidth: 1, dash: [7, 6]))
-                    Text("KeyFrames").font(.system(size: 11, weight: .semibold)).foregroundColor(Color.white.opacity(0.8))
+                    }.stroke(Color.primary.opacity(0.5), style: StrokeStyle(lineWidth: 1, dash: [7, 6]))
+                    Text("KeyFrames").font(.system(size: 11, weight: .semibold)).foregroundColor(Color.primary.opacity(0.8))
                         .padding(.horizontal, 5).background(NV.track).position(x: w / 2, y: 17)
                     ForEach(keyPositions.indices, id: \.self) { k in
                         let kp = keyPositions[k]
@@ -403,14 +403,14 @@ struct CurveEditorView: View {
                 for k in 1..<cols {
                     var v = Path(); let gx = g.x0 + g.w * CGFloat(k) / CGFloat(cols)
                     v.move(to: CGPoint(x: gx, y: box.minY)); v.addLine(to: CGPoint(x: gx, y: box.maxY))
-                    inner.stroke(v, with: .color(Color.white.opacity(0.05)), lineWidth: 0.5)
+                    inner.stroke(v, with: .color(Color.primary.opacity(0.05)), lineWidth: 0.5)
                 }
                 for k in 1..<rows {
                     var hLine = Path(); let gy = box.minY + g.h * CGFloat(k) / CGFloat(rows)
                     hLine.move(to: CGPoint(x: box.minX, y: gy)); hLine.addLine(to: CGPoint(x: box.maxX, y: gy))
-                    inner.stroke(hLine, with: .color(Color.white.opacity(0.05)), lineWidth: 0.5)
+                    inner.stroke(hLine, with: .color(Color.primary.opacity(0.05)), lineWidth: 0.5)
                 }
-                ctx.stroke(boxPath, with: .color(Color.white.opacity(0.3)), lineWidth: 1)
+                ctx.stroke(boxPath, with: .color(Color.primary.opacity(0.3)), lineWidth: 1)
                 // handle lines
                 if e.wave == 0 {
                     var h1 = Path(); h1.move(to: CGPoint(x: g.X(0), y: g.Y(0))); h1.addLine(to: CGPoint(x: g.X(e.x1), y: g.Y(e.y1)))
@@ -429,7 +429,7 @@ struct CurveEditorView: View {
                 let shade = GraphicsContext.Shading.linearGradient(
                     Gradient(colors: [Theme.cyan, Theme.blue]),
                     startPoint: CGPoint(x: g.X(0), y: g.Y(0)), endPoint: CGPoint(x: g.X(1), y: g.Y(1)))
-                ctx.stroke(curve, with: on ? shade : GraphicsContext.Shading.color(Color.white.opacity(0.45)),
+                ctx.stroke(curve, with: on ? shade : GraphicsContext.Shading.color(Color.primary.opacity(0.45)),
                            style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
                 // playhead: where the current source position sits on this piece's curve
                 var px = 0.0
@@ -444,14 +444,14 @@ struct CurveEditorView: View {
                 let r: CGFloat = 4.5
                 for (ex, ey) in [(0.0, 0.0), (1.0, 1.0)] {
                     let dot = CGRect(x: g.X(ex) - r, y: g.Y(ey) - r, width: 2 * r, height: 2 * r)
-                    ctx.fill(Path(ellipseIn: dot), with: .color(Color.white.opacity(0.7)))
+                    ctx.fill(Path(ellipseIn: dot), with: .color(Color.primary.opacity(0.7)))
                 }
             }
             .frame(width: size.width, height: size.height)
 
-            Text(String(format: "(%.2f)", piece?.from ?? 0)).font(.system(size: 11, weight: .medium)).foregroundColor(Color.white.opacity(0.8))
+            Text(String(format: "(%.2f)", piece?.from ?? 0)).font(.system(size: 11, weight: .medium)).foregroundColor(Color.primary.opacity(0.8))
                 .position(x: g.X(0), y: g.Y(0) + 15)
-            Text(String(format: "(%.2f)", piece?.to ?? 1)).font(.system(size: 11, weight: .medium)).foregroundColor(Color.white.opacity(0.8))
+            Text(String(format: "(%.2f)", piece?.to ?? 1)).font(.system(size: 11, weight: .medium)).foregroundColor(Color.primary.opacity(0.8))
                 .position(x: g.X(1), y: g.Y(1) - 15)
 
             menuButton.position(x: 20, y: g.Y(1) - 4)
@@ -479,7 +479,7 @@ struct CurveEditorView: View {
                 Image(systemName: "square.grid.2x2.fill").font(.system(size: 11, weight: .bold))
                 Text("Premade Graphs").font(.system(size: 12, weight: .semibold))
             }
-            .foregroundColor(.white).padding(.horizontal, 10).frame(height: 26)
+            .foregroundColor(Color.primary).padding(.horizontal, 10).frame(height: 26)
             .background(Theme.grad, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
         }.buttonStyle(PressStyle())
     }
@@ -496,7 +496,7 @@ struct CurveEditorView: View {
                 if let i = index { timeline.checkpoint(); timeline.setEase(at: i, nil, defaultSeconds: 0) }
             }
         } label: {
-            Image(systemName: "line.3.horizontal").font(.system(size: 16, weight: .semibold)).foregroundColor(.white)
+            Image(systemName: "line.3.horizontal").font(.system(size: 16, weight: .semibold)).foregroundColor(Color.primary)
                 .frame(width: 30, height: 28)
         }
     }
@@ -539,7 +539,7 @@ struct CurveEditorView: View {
     private func handle(_ which: Int, _ g: BoxGeo, _ e: Ease) -> some View {
         let hx = which == 1 ? e.x1 : e.x2
         let hy = which == 1 ? e.y1 : e.y2
-        return Circle().fill(Color.white)
+        return Circle().fill(Color.primary)
             .overlay(Circle().stroke(Theme.grad, lineWidth: 2))
             .frame(width: 15, height: 15)
             .padding(14).contentShape(Circle())
@@ -564,12 +564,12 @@ struct CurveEditorView: View {
     @ViewBuilder private var durationRow: some View {
         if let i = index, let p = piece, p.ease != nil {
             HStack(spacing: 8) {
-                Text("Duration").font(.system(size: 11, weight: .semibold)).foregroundColor(Color.white.opacity(0.6))
+                Text("Duration").font(.system(size: 11, weight: .semibold)).foregroundColor(Color.primary.opacity(0.6))
                 Slider(value: Binding(get: { p.seconds }, set: { timeline.setSeconds(at: i, $0) }),
                        in: 0.3...max(sourceSeconds * 4, 8),
                        onEditingChanged: { began in if began { timeline.checkpoint() }; onInteract(began) }).tint(Theme.cyan)
                 Text(String(format: "%.1fs", p.seconds)).font(.system(size: 11, weight: .semibold)).monospacedDigit()
-                    .foregroundColor(.white).frame(width: 40, alignment: .trailing)
+                    .foregroundColor(Color.primary).frame(width: 40, alignment: .trailing)
             }
             .padding(.horizontal, 10).frame(height: 28).background(NV.panel)
         }
@@ -588,11 +588,11 @@ struct CurveEditorView: View {
                         .position(x: plotX(Double(k + 1) / 10, w), y: 36 - (k == 4 ? 6 : 3.5))
                 }
                 Text(timecode(0)).font(.system(size: 11, weight: .medium)).monospacedDigit()
-                    .foregroundColor(Color.white.opacity(0.75)).position(x: plotX(0, w) + 29, y: 12)
+                    .foregroundColor(Color.primary.opacity(0.75)).position(x: plotX(0, w) + 29, y: 12)
                 Text(timecode(player.duration / 2)).font(.system(size: 11, weight: .medium)).monospacedDigit()
-                    .foregroundColor(Color.white.opacity(0.75)).position(x: plotX(0.5, w), y: 12)
+                    .foregroundColor(Color.primary.opacity(0.75)).position(x: plotX(0.5, w), y: 12)
                 Text(timecode(player.duration)).font(.system(size: 11, weight: .medium)).monospacedDigit()
-                    .foregroundColor(Color.white.opacity(0.75)).position(x: plotX(1, w) - 29, y: 12)
+                    .foregroundColor(Color.primary.opacity(0.75)).position(x: plotX(1, w) - 29, y: 12)
                 Rectangle().fill(NV.orange).frame(width: 1.5, height: 36).position(x: x, y: 18)
                 Circle().fill(NV.orange).frame(width: 7, height: 7).position(x: x, y: 3.5)
             }
