@@ -591,7 +591,7 @@ final class ExportJob: ObservableObject {
         // Anime is drawn on 2s/3s: each drawing is held for 2-3 source frames. Interpolating every source interval on its own then moves
         // only during every other interval, which looks like stutter. When many frames are held, interpolate drawing to drawing instead.
         let heldRatio = analysis.heldFrameRatio
-        if opts.autoModel { opts.mode = heldRatio > 0.2 ? .anime : .rife }
+        if opts.autoModel { opts.mode = .rife }
         let useDedupe = opts.dedupe || (opts.precut && heldRatio > 0.05) || (opts.autoDedupe && heldRatio > 0.2)
         // What the time map really does, so a curve that has no effect shows up in the export summary.
         var minSpeed = Double.infinity, maxSpeed = 0.0
