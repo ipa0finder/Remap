@@ -36,7 +36,7 @@ struct SpeedGraphView: View {
     private func chip(_ title: String, on: Bool = false, enabled: Bool = true, _ action: @escaping () -> Void) -> some View {
         Button { Haptic.tick(); action() } label: {
             Text(title).font(.system(size: 12, weight: .semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
-                .background(on ? Theme.cyan.opacity(0.35) : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .background(on ? Theme.cyan.opacity(0.35) : Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(PressStyle()).opacity(enabled ? 1 : 0.4).disabled(!enabled)
     }
@@ -119,7 +119,7 @@ struct SpeedGraphView: View {
                 ZStack {
                     Color.clear.frame(width: 44, height: 44).contentShape(Circle())
                     RoundedRectangle(cornerRadius: 3, style: .continuous)
-                        .fill(k.id == selected ? Color.white : Theme.cyan)
+                        .fill(k.id == selected ? Color.primary : Theme.cyan)
                         .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).stroke(Color.black, lineWidth: 2))
                         .frame(width: 15, height: 15).rotationEffect(.degrees(45))
                         .scaleEffect(k.id == selected ? 1.3 : 1)
