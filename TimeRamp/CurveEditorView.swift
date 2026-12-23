@@ -26,7 +26,7 @@ let premadeGraphs: [Ease] = [
 ]
 
 private enum NV {
-    static let orange = Color(red: 1.0, green: 0.62, blue: 0.10)     // playhead, same family as the speed graph's
+    static let orange = Color.gray     // playhead, same family as the speed graph's
     static let well = Color.primary.opacity(0.08)
     static let track = Theme.card
     static let panel = Theme.card
