@@ -1,3 +1,4 @@
+import CoreImage
 import Accelerate
 import AVFoundation
 import CoreVideo
@@ -35,6 +36,7 @@ struct ExportOptions: Equatable {
     var previewSeconds = 2.0
     var previewMaxSide = 0               // longest side in pixels, 0 = full size
     var holds: [ClosedRange<Double>] = []  // clip fractions locked to real frames, no AI
+    var auditCuts = false                    // save output frames around cuts as PNGs
     var warpGuard = true                 // replace AI blocks that have no match in either source frame by the nearer source frame
     var maxHold = 0.12                   // longest time one picture may stay on screen before the rest is cut (seconds)
     var trimTail = true                  // cut a creeping end that no longer moves the picture (explicit freezes are kept)
@@ -507,6 +509,7 @@ final class ExportJob: ObservableObject {
     @Published var resultURL: URL?
     @Published var errorText: String?
     @Published var summary = ""
+    @Published var badge = ""
     private let lock = NSLock()
     private var cancelled = false
 
@@ -623,7 +626,8 @@ final class ExportJob: ObservableObject {
                 let mp = Double(w * h) / 1_000_000
                 let balancedDiv = mp > 1.2 ? 2 : 1
                 let fastDiv = mp > 3.0 ? 4 : (mp > 0.5 ? 2 : 1)
-                rife?.flowDivisor = opts.quality == .max ? 1 : (opts.quality == .balanced ? balancedDiv : fastDiv)
+                rife?.flowDivisor = 1        // always full-resolution flow
+                if opts.mode == .rife { try RIFEIntegrity.verify() }
                 // Anime line art: on the GPU the networks keep full size on Balanced, so ink lines are not rescaled and softened.
                 if opts.mode == .anime, opts.useGPU, RIFEInterpolator.gpuAvailable(), opts.quality == .balanced { rife?.flowDivisor = 1 }
                 // Anime model: every grid frame is one network run. 3 levels = up to 7 runs per pair, so only Max pays for it.
@@ -684,6 +688,10 @@ final class ExportJob: ObservableObject {
         let began = Date()
         var rifeFailed = false
         var rifeError = ""
+        var snapped = 0, auditSaved = 0
+        let auditContext = CIContext()
+        CutAudit.reset()
+        DispatchQueue.main.async { self.badge = "" }
         var aiFrames = 0, blendFrames = 0, heldFrames = 0, blurFrames = 0
         var synthDone = 0
         var synthSeconds = 0.0
@@ -821,9 +829,11 @@ final class ExportJob: ObservableObject {
                     r.pairKey = (Int64(plan.a) << 32) | Int64(plan.b)
                     do {
                         try r.interpolate(from: fa, to: fb, t: plan.t, output: dstBuf); done = true; aiFrames += 1
-                        if opts.warpGuard { let g = warpTool.apply(synth: dstBuf, a: fa, b: fb, t: Double(plan.t), key: (plan.a, plan.b)); guardBad += g.0; guardAll += g.1 }
+                        if opts.warpGuard { let g = warpTool.apply(synth: dstBuf, a: fa, b: fb, t: Double(plan.t), key: (plan.a, plan.b)); guardBad += g.0; guardAll += g.1
+                            if g.1 > 0 && Double(g.0) / Double(g.1) > 0.15 { Blender.blend(fa, fb, t: plan.t < 0.5 ? 0 : 1, into: dstBuf); snapped += 1 }   // whole frame to the nearest real one
+                        }
                     }
-                    catch { rifeFailed = true; rifeError = error.localizedDescription }
+                    catch { throw ExportError(message: "RIFE failed on frame \(n - n0 + 1): \(error.localizedDescription). Export stopped.") }
                 }
                 if !done && opts.mode == .flow {
                     // Pure optical-flow interpolation: flow once per source pair, then warp both neighbours.
@@ -834,7 +844,10 @@ final class ExportJob: ObservableObject {
                         flowFrames += 1
                     }
                 }
-                if !done { Blender.blend(fa, fb, t: plan.t, into: dstBuf); blendFrames += 1 }
+                if !done {
+                    if opts.mode == .rife || opts.mode == .anime { throw ExportError(message: "AI produced no frame at \(n - n0 + 1). Export stopped.") }
+                    Blender.blend(fa, fb, t: plan.t, into: dstBuf); blendFrames += 1
+                }
                 outBuf = dstBuf
                 synthDone += 1
                 aiSeconds = max(Date().timeIntervalSince(synthStart) - flowSeconds, 0)
@@ -882,6 +895,13 @@ final class ExportJob: ObservableObject {
                 Thread.sleep(forTimeInterval: 0.004)
             }
             let pts = CMTime(value: Int64(n - n0) * 1000, timescale: fpsTimescale)    // exactly frameIndex / outFPS
+            if opts.auditCuts && auditSaved < 120 {
+                let lo = max(0, plan.a - 2), hi = min(analysis.frameCount - 1, plan.b + 2)
+                if lo <= hi && (lo...hi).contains(where: { analysis.isCut[$0] }) {
+                    CutAudit.save(outBuf, name: String(format: "%06d-src%d-%@", n - n0, plan.a, plan.needsInterpolation ? "ai" : "real"), context: auditContext)
+                    auditSaved += 1
+                }
+            }
             if !adaptor.append(outBuf, withPresentationTime: pts) { throw writer.error ?? ExportError(message: "Write failed") }
             audio?.pump(upTo: Double(n) / outFPS + 0.5)
 
@@ -929,6 +949,10 @@ final class ExportJob: ObservableObject {
         summaryText += " · dead frames \(Int((heldRatio * 100).rounded()))% \(useDedupe ? "stripped before interpolation" : "kept")"
         if guardAll > 0 { summaryText += String(format: " · warp guard replaced %.1f%% of AI blocks", Double(guardBad) / Double(guardAll) * 100) }
         summaryText += note
+        let device = opts.useGPU && RIFEInterpolator.gpuAvailable() ? "GPU" : "CPU"
+        let engineName = opts.mode == .rife ? "RIFE 4.25" : "\(opts.mode)"
+        let status = "\(engineName) · \(device) · \(guardFrames) cut/flash holds · Warp guard: \(guardBad) blocks, \(snapped) whole frames snapped"
+        DispatchQueue.main.async { self.badge = status }
         DispatchQueue.main.async { self.summary = summaryText }
         return outURL
     }
