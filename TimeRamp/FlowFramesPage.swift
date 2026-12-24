@@ -139,6 +139,7 @@ struct FlowframesPage: View {
         VStack(alignment: .leading, spacing: 8) {
             exportLabel("Held frames (anime on 2s / 3s)")
             HoldRanges(holds: $opts.holds)
+            Toggle("Save frames around cuts (audit)", isOn: $opts.auditCuts).font(.system(size: 14))
             ExportToggle(title: "Precut: strip dead frames first", isOn: $opts.precut, sub: "Removes duplicate and non-moving frames before the AI runs, then paces the unique drawings evenly. Best for anime on 2s/3s, with 120 or 240 fps.")
             ExportToggle(title: "Auto-detect held frames", isOn: $opts.autoDedupe, sub: "De-duplicates by itself when the clip is drawn on 2s/3s. Removes the stutter, keeps every unique drawing.")
             ExportToggle(title: "De-duplicate frames", isOn: $opts.dedupe, sub: "Force it on even if no held frames are detected.")
