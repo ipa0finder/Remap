@@ -1,24 +1,27 @@
 name: build-ipa
-# Everything runs inside GitHub, nothing external.
-# GitHub's hosted macOS machines sometimes cannot be assigned ("The job was not acquired by Runner of type hosted",
-# "Internal server error. Correlation ID ..."). So the build is tried on several different macOS runner labels in turn.
-# A later attempt starts ONLY when the previous one never got a machine (its first step never ran).
-# If a build really started and failed (compile error), nothing else is tried: read the red "Build diagnostics" annotation.
+# One build per branch: a newer push cancels the older one (web-editor commits no longer pile up in the queue).
+# If the first machine is never assigned, one retry runs on an Intel runner. No sleeping.
 on:
   push:
+    paths-ignore: ["**.md"]
   workflow_dispatch:
     inputs:
       runner:
-        description: "Optional: force the first attempt onto one label (macos-15, macos-26, macos-15-intel, macos-26-intel). Leave empty for the automatic order."
-        required: false
-        default: ""
+        description: "Runner for the first attempt"
+        type: choice
+        options: [macos-15, macos-latest, macos-26, macos-15-intel, macos-26-intel]
+        default: macos-15
       increased_memory:
-        description: "Sign the app with the increased-memory-limit entitlement (needs a sideload tool / account that allows it; leave off otherwise or the install can fail)."
+        description: "Sign with the increased-memory-limit entitlement"
         required: false
         default: "false"
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  attempt1:
+  build:
     runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 30
     outputs:
       started: ${{ steps.mark.outputs.started }}
     steps:
@@ -27,72 +30,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/build-ipa
 
-  attempt2:
-    needs: [attempt1]
-    if: ${{ always() && needs.attempt1.result == 'failure' && needs.attempt1.outputs.started != 'true' }}
-    runs-on: macos-26
-    outputs:
-      started: ${{ steps.mark.outputs.started }}
-    steps:
-      - id: mark
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/build-ipa
-
-  attempt3:
-    needs: [attempt2]
-    if: ${{ always() && needs.attempt2.result == 'failure' && needs.attempt2.outputs.started != 'true' }}
+  fallback:
+    needs: [build]
+    if: ${{ !cancelled() && needs.build.result == 'failure' && needs.build.outputs.started != 'true' }}
     runs-on: macos-15-intel
+    timeout-minutes: 30
     outputs:
       started: ${{ steps.mark.outputs.started }}
     steps:
       - id: mark
         run: echo "started=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/build-ipa
-
-  attempt4:
-    needs: [attempt3]
-    if: ${{ always() && needs.attempt3.result == 'failure' && needs.attempt3.outputs.started != 'true' }}
-    runs-on: macos-26-intel
-    outputs:
-      started: ${{ steps.mark.outputs.started }}
-    steps:
-      - id: mark
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/build-ipa
-
-  pause1:
-    needs: [attempt4]
-    if: ${{ always() && needs.attempt4.result == 'failure' && needs.attempt4.outputs.started != 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "No macOS machine was available on any label. Waiting 10 minutes, then trying again." && sleep 600
-
-  attempt5:
-    needs: [pause1]
-    if: ${{ always() && needs.pause1.result == 'success' }}
-    runs-on: macos-15
-    outputs:
-      started: ${{ steps.mark.outputs.started }}
-    steps:
-      - id: mark
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/build-ipa
-
-  pause2:
-    needs: [attempt5]
-    if: ${{ always() && needs.attempt5.result == 'failure' && needs.attempt5.outputs.started != 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "Still no macOS machine. Waiting 15 minutes, then one last try." && sleep 900
-
-  attempt6:
-    needs: [pause2]
-    if: ${{ always() && needs.pause2.result == 'success' }}
-    runs-on: macos-26
-    steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/build-ipa
