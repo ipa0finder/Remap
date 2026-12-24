@@ -102,6 +102,10 @@ struct ExportRunView: View {
                 }.buttonStyle(PressStyle())
             } else if let url = job.resultURL {
                 Text("Finished").font(.system(size: 18, weight: .bold))
+                if !job.badge.isEmpty {
+                    Text(job.badge).font(.caption.bold()).padding(8).background(Theme.card, in: Capsule())
+                }
+                if !CutAudit.files.isEmpty { ShareLink("Share frames around cuts", items: CutAudit.files) }
                 Text(job.summary).font(.footnote).opacity(0.6)
                 ShareLink(item: url) {
                     Text("Save or share video").font(.system(size: 16, weight: .bold)).frame(maxWidth: .infinity).padding(.vertical, 12)
