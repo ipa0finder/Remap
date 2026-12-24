@@ -613,7 +613,7 @@ bool V4Hybrid(ncnn::Net& net, const ncnn::Mat& full0, const ncnn::Mat& full1, fl
             return NO;
         }
     }
-    const int wp = (w + 127) / 128 * 128, hp = (h + 127) / 128 * 128;
+    const int wp = (w + 63) / 64 * 64, hp = (h + 63) / 64 * 64;
     NSLog(@"RIFE input %dx%d padded %dx%d", w, h, wp, hp);
     ncnn::Mat res;
     bool paddedResult = true;
