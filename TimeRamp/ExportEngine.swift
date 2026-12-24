@@ -34,6 +34,7 @@ struct ExportOptions: Equatable {
     var previewCenter: Double? = nil     // source position 0...1 to render around, nil = the whole clip
     var previewSeconds = 2.0
     var previewMaxSide = 0               // longest side in pixels, 0 = full size
+    var holds: [ClosedRange<Double>] = []  // clip fractions locked to real frames, no AI
     var warpGuard = true                 // replace AI blocks that have no match in either source frame by the nearer source frame
     var maxHold = 0.12                   // longest time one picture may stay on screen before the rest is cut (seconds)
     var trimTail = true                  // cut a creeping end that no longer moves the picture (explicit freezes are kept)
@@ -628,7 +629,7 @@ final class ExportJob: ObservableObject {
                 // Anime model: every grid frame is one network run. 3 levels = up to 7 runs per pair, so only Max pays for it.
                 rife?.animeDepth = opts.quality == .max ? 3 : 2
             } catch {
-                note += " (\(error.localizedDescription), using blend)"
+                throw ExportError(message: "\(error.localizedDescription). Export stopped instead of blending.")
             }
         }
 
@@ -638,7 +639,7 @@ final class ExportJob: ObservableObject {
         var blurNeeded = 0
         for n in n0..<n1 {
             let s = mapper.sample(n)
-            let p = analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts, holdSwaps: opts.holdSwaps)
+            let p = opts.held(s.sourcePos, analysis.frameCount) ?? analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts, holdSwaps: opts.holdSwaps)
             let st = abs(mapper.sample(n + 1).sourcePos - s.sourcePos)
             if opts.motionBlur && st > 0.02 { blurNeeded += 1 }
             if !p.needsInterpolation || (opts.aiOnlyWhenSlow && st >= 0.999) { countedPlan = nil; continue }
@@ -760,7 +761,7 @@ final class ExportJob: ObservableObject {
             let s = mapper.sample(n)
             var decodeSeconds = 0.0, aiSeconds = 0.0
             flowSeconds = 0
-            var plan = analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts, holdSwaps: opts.holdSwaps)
+            var plan = opts.held(s.sourcePos, analysis.frameCount) ?? analysis.plan(position: s.sourcePos, dedupe: useDedupe, sceneCuts: opts.sceneCuts, holdSwaps: opts.holdSwaps)
             if plan.held { guardFrames += 1 }
             peakMB = max(peakMB, footprintMB())
             // Source frames advanced per output frame (absolute: reverse counts too). About 1 or more means every output frame lands on a new source frame.
@@ -930,5 +931,15 @@ final class ExportJob: ObservableObject {
         summaryText += note
         DispatchQueue.main.async { self.summary = summaryText }
         return outURL
+    }
+}
+
+extension ExportOptions {
+    /// Inside a hold range the nearest real frame is used as is.
+    func held(_ position: Double, _ count: Int) -> FramePlan? {
+        let where_ = position / Double(max(1, count - 1))
+        guard holds.contains(where: { $0.contains(where_) }) else { return nil }
+        let i = min(max(Int(position.rounded()), 0), count - 1)
+        return FramePlan(a: i, b: i, t: 0, held: true)
     }
 }
