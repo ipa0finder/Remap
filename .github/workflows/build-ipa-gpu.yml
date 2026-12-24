@@ -1,18 +1,45 @@
 name: build-ipa-gpu
-on: [workflow_dispatch]
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        type: choice
+        options: [macos-15, macos-latest, macos-26, macos-15-intel, macos-26-intel]
+        default: macos-15
+concurrency:
+  group: build-ipa-gpu-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Find ncnn version
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "ncnn=$(gh release view --repo Tencent/ncnn --json tagName -q .tagName)" >> "$GITHUB_OUTPUT"
+          echo "mvk=$(gh release view --repo KhronosGroup/MoltenVK --json tagName -q .tagName)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: ncnn
+        with:
+          path: Frameworks
+          key: ncnn-ios-vulkan-${{ steps.ver.outputs.ncnn }}-mvk-${{ steps.ver.outputs.mvk }}-v1
+      - uses: actions/cache@v4
+        with:
+          path: Models/rife-v4.25
+          key: rife-4.25-13338e38debe2e400b3eeecf6792312d01a692f9
       - name: Fetch ncnn (Vulkan) and MoltenVK
+        if: steps.ncnn.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p Frameworks && cd Frameworks
-          gh release download --repo Tencent/ncnn --pattern 'ncnn-*-ios-vulkan.zip' --clobber
+          gh release download "${{ steps.ver.outputs.ncnn }}" --repo Tencent/ncnn --pattern 'ncnn-*-ios-vulkan.zip' --clobber
           unzip -q ncnn-*-ios-vulkan.zip -d ncnn_unz
-          gh release download --repo KhronosGroup/MoltenVK --pattern 'MoltenVK-ios.tar' --clobber
+          gh release download "${{ steps.ver.outputs.mvk }}" --repo KhronosGroup/MoltenVK --pattern 'MoltenVK-ios.tar' --clobber
           mkdir mvk_unz && tar -xf MoltenVK-ios.tar -C mvk_unz
           echo "--- ncnn zip:"; find ncnn_unz -maxdepth 4 | head -40
           echo "--- MoltenVK:"; find mvk_unz -maxdepth 5 -name '*.xcframework' | head
@@ -20,6 +47,10 @@ jobs:
           find mvk_unz -type d -name MoltenVK.xcframework -prune -exec cp -R {} . \; 
           ls -d *.framework *.xcframework
           test -d ncnn.framework && test -d glslang.framework && test -d openmp.framework && test -d MoltenVK.xcframework
+          rm -f ./*.zip ./*.tar
+      - name: Point the build at ncnn
+        run: |
+          cd Frameworks
           NET_H=$(find "$PWD" -name net.h | head -1)
           test -n "$NET_H" || { echo "::error::net.h not found in ncnn zip"; exit 1; }
           D=$(dirname "$NET_H")
@@ -30,10 +61,11 @@ jobs:
           rm -rf Models/v4      # stale tracked 4.6 files
           mkdir -p Models/rife-v4.25
           BASE=https://github.com/TNTwise/rife-ncnn-vulkan/raw/13338e38debe2e400b3eeecf6792312d01a692f9/models/rife-v4.25
-          for f in flownet.param flownet.bin; do curl -fL --retry 3 -o "Models/rife-v4.25/$f" "$BASE/$f"; done
+          for f in flownet.param flownet.bin; do [ -s "Models/rife-v4.25/$f" ] || curl -fL --retry 3 -o "Models/rife-v4.25/$f" "$BASE/$f"; done
           grep -q rife.Warp Models/rife-v4.25/flownet.param
           test "$(wc -c < Models/rife-v4.25/flownet.bin)" -gt 5000000
           shasum -a 256 Models/rife-v4.25/flownet.*
+          if [ -f .github/rife-4.25.sha256 ]; then shasum -a 256 -c .github/rife-4.25.sha256; fi
           python3 - <<'PY'
           import os, collections
           d='Models/rife-v4.25/'; total=0; kinds=collections.Counter()
@@ -48,9 +80,9 @@ jobs:
               elif kind=='MemoryData': total+=4*max(g(0),1)*max(g(1),1)*max(g(11),1)*max(g(2),1)
           got=os.path.getsize(d+'flownet.bin')
           print('expected',total,'actual',got,dict(kinds))
-          if total!=got: print('::warning::RIFE size check differs: expected %d, got %d'%(total,got))
+          if total!=got: raise SystemExit('::error::RIFE .param/.bin mismatch: expected %d, got %d'%(total,got))
           PY
-      - run: brew install xcodegen && xcodegen generate --spec project-gpu.yml
+      - run: command -v xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen; xcodegen generate --spec project-gpu.yml
       - name: Build unsigned
         run: |
           set -o pipefail
