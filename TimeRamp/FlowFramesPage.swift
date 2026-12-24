@@ -138,6 +138,7 @@ struct FlowframesPage: View {
     private var heldSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             exportLabel("Held frames (anime on 2s / 3s)")
+            HoldRanges(holds: $opts.holds)
             ExportToggle(title: "Precut: strip dead frames first", isOn: $opts.precut, sub: "Removes duplicate and non-moving frames before the AI runs, then paces the unique drawings evenly. Best for anime on 2s/3s, with 120 or 240 fps.")
             ExportToggle(title: "Auto-detect held frames", isOn: $opts.autoDedupe, sub: "De-duplicates by itself when the clip is drawn on 2s/3s. Removes the stutter, keeps every unique drawing.")
             ExportToggle(title: "De-duplicate frames", isOn: $opts.dedupe, sub: "Force it on even if no held frames are detected.")
@@ -165,5 +166,33 @@ struct FlowframesPage: View {
         }
         .buttonStyle(PressStyle()).disabled(!player.hasVideo)
         .padding(.top, 4)
+    }
+}
+
+/// Lock impact shots: pick a start and end, and no AI frames are made in between.
+struct HoldRanges: View {
+    @Binding var holds: [ClosedRange<Double>]
+    @EnvironmentObject private var player: PlayerModel
+    @State private var start = 0.0
+    @State private var end = 0.1
+
+    private func time(_ f: Double) -> String { String(format: "%.2fs", f * player.duration) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Hold shots (no AI)").font(.system(size: 14, weight: .bold))
+            Text("Start \(time(start))").font(.caption)
+            Slider(value: $start, in: 0...1)
+            Text("End \(time(end))").font(.caption)
+            Slider(value: $end, in: 0...1)
+            HStack {
+                Button("Add hold") { holds.append(min(start, end)...max(start, end)) }
+                Button("Bypass whole clip") { holds = [0...1] }
+            }.buttonStyle(.bordered)
+            ForEach(Array(holds.enumerated()), id: \.offset) { i, r in
+                Button("Remove \(time(r.lowerBound)) to \(time(r.upperBound))") { holds.remove(at: i) }.font(.caption)
+            }
+        }
+        .foregroundColor(Color.primary)
     }
 }
