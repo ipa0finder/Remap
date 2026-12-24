@@ -66,6 +66,8 @@ jobs:
           test "$(wc -c < Models/rife-v4.25/flownet.bin)" -gt 5000000
           shasum -a 256 Models/rife-v4.25/flownet.*
           if [ -f .github/rife-4.25.sha256 ]; then shasum -a 256 -c .github/rife-4.25.sha256; fi
+          grep -q "(w + 63) / 64 \* 64" TimeRamp/RIFEInterpolator.mm   # padding = 64
+          for f in flownet.param flownet.bin; do p="Models/rife-v4.25/$f"; echo "$(wc -c < $p | tr -d ' ') $(shasum -a 256 $p | cut -d' ' -f1) $f"; done > Models/rife-v4.25/manifest.txt
           python3 - <<'PY'
           import os, collections
           d='Models/rife-v4.25/'; total=0; kinds=collections.Counter()
