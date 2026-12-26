@@ -36,6 +36,7 @@ struct ExportOptions: Equatable {
     var previewSeconds = 2.0
     var previewMaxSide = 0               // longest side in pixels, 0 = full size
     var holds: [ClosedRange<Double>] = []  // clip fractions locked to real frames, no AI
+    var holdRedraws = true                   // no AI between two different drawings (it ghosts)
     var auditCuts = false                    // save output frames around cuts as PNGs
     var warpGuard = true                 // replace AI blocks that have no match in either source frame by the nearer source frame
     var maxHold = 0.12                   // longest time one picture may stay on screen before the rest is cut (seconds)
@@ -688,7 +689,8 @@ final class ExportJob: ObservableObject {
         let began = Date()
         var rifeFailed = false
         var rifeError = ""
-        var snapped = 0, auditSaved = 0
+        var snapped = 0, auditSaved = 0, redrawHolds = 0
+        let swapGate = SwapGate()
         let auditContext = CIContext()
         CutAudit.reset()
         DispatchQueue.main.async { self.badge = "" }
@@ -825,6 +827,10 @@ final class ExportJob: ObservableObject {
                         panFrames += 1
                     }
                 }
+                if !done && opts.holdRedraws && rife != nil && swapGate.isRedraw(fa, fb, key: (Int64(plan.a) << 32) | Int64(plan.b)) {
+                    Blender.blend(fa, fb, t: plan.t < 0.5 ? 0 : 1, into: dstBuf)     // nearest real drawing
+                    done = true; redrawHolds += 1
+                }
                 if !done, let r = rife, !rifeFailed {
                     r.pairKey = (Int64(plan.a) << 32) | Int64(plan.b)
                     do {
@@ -951,7 +957,7 @@ final class ExportJob: ObservableObject {
         summaryText += note
         let device = opts.useGPU && RIFEInterpolator.gpuAvailable() ? "GPU" : "CPU"
         let engineName = opts.mode == .rife ? "RIFE 4.25" : "\(opts.mode)"
-        let status = "\(engineName) · \(device) · \(guardFrames) cut/flash holds · Warp guard: \(guardBad) blocks, \(snapped) whole frames snapped"
+        let status = "\(engineName) · \(device) · \(guardFrames) cut/flash holds · \(redrawHolds) redraw holds · Warp guard: \(guardBad) blocks, \(snapped) whole frames snapped"
         DispatchQueue.main.async { self.badge = status }
         DispatchQueue.main.async { self.summary = summaryText }
         return outURL
