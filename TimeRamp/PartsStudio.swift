@@ -73,8 +73,8 @@ private struct Failure: LocalizedError {
 
 // MARK: - Model download (runs once, then everything is offline)
 private enum ModelStore {
-    static let sizeText = "about 0.34 GB"
-    static let models: [(String, String)] = [("Parts", "VioletXF/manga-character-parts-coreml"), ("LaMa", "singletonstudio/LaMa-CoreML")] + ["ImageEncoder", "PromptEncoder", "MaskDecoder"].map { ("SAM2_1Small\($0)FLOAT16", "apple/coreml-sam2.1-small") }
+    static let sizeText = "about 0.7 GB"
+    static let models: [(String, String)] = [("Parts", "VioletXF/manga-character-parts-coreml"), ("LaMa", "singletonstudio/LaMa-CoreML")] + ["ImageEncoder", "PromptEncoder", "MaskDecoder"].map { ("SAM2_1Large\($0)FLOAT16", "apple/coreml-sam2.1-large") }
     static var dir: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("PartsModels") }
     static func compiled(_ n: String) -> URL { dir.appendingPathComponent("\(n).mlmodelc") }
     static var installed: Bool { (models.map { $0.0 } + ["Upscale"]).allSatisfy { FileManager.default.fileExists(atPath: compiled($0).path) } }
@@ -82,6 +82,7 @@ private enum ModelStore {
     static func install(status: @MainActor (String) -> Void) async throws {
         let fm = FileManager.default
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        for part in ["ImageEncoder", "PromptEncoder", "MaskDecoder"] { try? fm.removeItem(at: compiled("SAM2_1Small\(part)FLOAT16")) }
         for (name, repo) in models where !fm.fileExists(atPath: compiled(name).path) {
             let pack = fm.temporaryDirectory.appendingPathComponent("\(name).mlpackage")
             try? fm.removeItem(at: pack)
@@ -130,6 +131,7 @@ private func makeImage(_ px: [UInt8], _ w: Int, _ h: Int, gray: Bool = false) th
 }
 
 private struct Splitter {
+    var hard = false              // pixel art: no soft edges, repaint in the source palette
     let w: Int, h: Int
     var px: [UInt8]              // RGBA; alpha 0 = background
     var part: [Int] = []         // per pixel, -1 = background
@@ -393,7 +395,7 @@ private struct Splitter {
             for p in front {
                 for n in around(p) where !seen[n] {
                     seen[n] = true; next.append(n)
-                    let soft = step == 0 && px[n * 4 + 3] > 0
+                    let soft = !hard && step == 0 && px[n * 4 + 3] > 0
                     for c in 0..<3 { layer[n * 4 + c] = soft ? px[n * 4 + c] : layer[p * 4 + c] }
                     if soft { layer[n * 4 + 3] = px[n * 4 + 3] / 3 }
                 }
@@ -402,12 +404,39 @@ private struct Splitter {
         }
     }
 
+    /// Grows a mask by `steps` pixels, only into pixels that `allow` accepts.
+    func dilate(_ mask: [Bool], steps: Int, allow: (Int) -> Bool) -> [Bool] {
+        var out = mask
+        var front = (0..<(w * h)).filter { mask[$0] }
+        for _ in 0..<steps {
+            var next: [Int] = []
+            for p in front { for n in around(p) where !out[n] && allow(n) { out[n] = true; next.append(n) } }
+            front = next
+            if front.isEmpty { break }
+        }
+        return out
+    }
+
+    /// Morphological closing, then enclosed holes are filled.
+    func closed(_ mask: [Bool], _ r: Int) -> [Bool] {
+        var out = dilate(mask, steps: r) { _ in true }
+        var set = (0..<(w * h)).filter { out[$0] }
+        for _ in 0..<r {
+            let edge = set.filter { p in around(p).contains { !out[$0] } }
+            for p in edge { out[p] = false }
+            set = set.filter { out[$0] }
+        }
+        let border = (0..<(w * h)).map { p -> Bool in !out[p] && (p < w || p >= w * (h - 1) || p % w == 0 || p % w == w - 1) }
+        let outside = dilate(border, steps: w * h) { !out[$0] }
+        return outside.map { !$0 }
+    }
+
     /// LaMa repaints the hidden area, seeing only this part's own colours.
-    func redraw(_ layer: inout [UInt8], id: Int, hole: [Bool], lama: MLModel) throws {
+    func redraw(_ layer: inout [UInt8], id: Int, hole: [Bool], erase: [Bool], lama: MLModel) throws {
         var x0 = w, y0 = h, x1 = 0, y1 = 0, sum = [0, 0, 0], count = 0
         for p in 0..<(w * h) where part[p] == id || hole[p] {
             x0 = min(x0, p % w); x1 = max(x1, p % w); y0 = min(y0, p / w); y1 = max(y1, p / w)
-            if part[p] == id && !hole[p] { for c in 0..<3 { sum[c] += Int(px[p * 4 + c]) }; count += 1 }
+            if part[p] == id && !erase[p] { for c in 0..<3 { sum[c] += Int(px[p * 4 + c]) }; count += 1 }
         }
         guard count > 0, hole.contains(true) else { return }
         let side = max(x1 - x0, y1 - y0) * 11 / 10 + 8
@@ -417,8 +446,8 @@ private struct Splitter {
             for i in 0..<800 {
                 let x = ox + i * side / 800, y = oy + j * side / 800, q = j * 800 + i
                 let p = x >= 0 && y >= 0 && x < w && y < h ? y * w + x : -1
-                for c in 0..<3 { img[q * 4 + c] = p >= 0 && part[p] == id && !hole[p] ? px[p * 4 + c] : UInt8(sum[c] / count) }
-                if p >= 0 && hole[p] { mask[q] = 255 }
+                for c in 0..<3 { img[q * 4 + c] = p >= 0 && part[p] == id && !erase[p] ? px[p * 4 + c] : UInt8(sum[c] / count) }
+                if p >= 0 && erase[p] { mask[q] = 255 }
             }
         }
         let inputs = lama.modelDescription.inputDescriptionsByName
@@ -431,9 +460,20 @@ private struct Splitter {
         CIContext().render(CIImage(cvPixelBuffer: buffer), toBitmap: &out, rowBytes: 3200,
                            bounds: CGRect(x: 0, y: 0, width: 800, height: 800), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
         try UIImage(cgImage: try makeImage(out, 800, 800)).pngData()?.write(to: debugDir.appendingPathComponent("\(id)-3-lama-output.png"))
+        var counts: [Int: Int] = [:]
+        if hard {
+            for p in 0..<(w * h) where part[p] == id && !erase[p] { counts[Int(px[p * 4]) << 16 | Int(px[p * 4 + 1]) << 8 | Int(px[p * 4 + 2]), default: 0] += 1 }
+        }
+        let palette = counts.sorted { $0.value > $1.value }.prefix(64).map { $0.key }
+        func distance(_ c: Int, _ l: [UInt8], _ p: Int) -> Int {
+            abs((c >> 16) - Int(l[p * 4])) + abs(((c >> 8) & 255) - Int(l[p * 4 + 1])) + abs((c & 255) - Int(l[p * 4 + 2]))
+        }
         for p in 0..<(w * h) where hole[p] {
             let i = min(799, max(0, (p % w - ox) * 800 / side)), j = min(799, max(0, (p / w - oy) * 800 / side))
             for c in 0..<3 { layer[p * 4 + c] = out[(j * 800 + i) * 4 + c] }
+            if let best = palette.min(by: { a, b in distance(a, layer, p) < distance(b, layer, p) }) {
+                layer[p * 4] = UInt8(best >> 16); layer[p * 4 + 1] = UInt8((best >> 8) & 255); layer[p * 4 + 2] = UInt8(best & 255)
+            }
             layer[p * 4 + 3] = 255
         }
     }
@@ -451,19 +491,29 @@ private struct Splitter {
 
     /// SAM 2.1 box prompts. The encoder is released before the small prompt and mask models load.
     func samMasks(_ boxes: [Oval]) throws -> [[Bool]] {
-        var opaque = px
-        for i in stride(from: 3, to: opaque.count, by: 4) { opaque[i] = 255 }
-        let picture = try makeImage(opaque, w, h)
+        // Encode only the region holding the prompts, so its detail isn't lost in a whole-canvas downscale
+        let lx = boxes.map { $0.x - $0.rx }.min() ?? 0, hx = boxes.map { $0.x + $0.rx }.max() ?? Double(w)
+        let ly = boxes.map { $0.y - $0.ry }.min() ?? 0, hy = boxes.map { $0.y + $0.ry }.max() ?? Double(h)
+        let side = max(64, Int(max(hx - lx, hy - ly) * 1.25))
+        let ox = Int((lx + hx) / 2) - side / 2, oy = Int((ly + hy) / 2) - side / 2
+        var crop = [UInt8](repeating: 255, count: side * side * 4)
+        for y in max(0, -oy)..<max(0, min(side, h - oy)) {
+            for x in max(0, -ox)..<max(0, min(side, w - ox)) {
+                for c in 0..<3 { crop[(y * side + x) * 4 + c] = px[((y + oy) * w + x + ox) * 4 + c] }
+            }
+        }
+        let picture = try makeImage(crop, side, side)
         let image: MLFeatureProvider = try autoreleasepool {
-            let encoder = try load("SAM2_1SmallImageEncoderFLOAT16")
+            let encoder = try load("SAM2_1LargeImageEncoderFLOAT16")
             guard let c = encoder.modelDescription.inputDescriptionsByName["image"]?.imageConstraint else { throw Failure("SAM encoder input") }
             let value = try MLFeatureValue(cgImage: picture, constraint: c, options: [.cropAndScale: VNImageCropAndScaleOption.scaleFill.rawValue])
             return try encoder.prediction(from: MLDictionaryFeatureProvider(dictionary: ["image": value]))
         }
-        let prompter = try load("SAM2_1SmallPromptEncoderFLOAT16"), decoder = try load("SAM2_1SmallMaskDecoderFLOAT16")
+        let prompter = try load("SAM2_1LargePromptEncoderFLOAT16"), decoder = try load("SAM2_1LargeMaskDecoderFLOAT16")
         return try boxes.map { o -> [Bool] in
             let points = try MLMultiArray(shape: [1, 2, 2], dataType: .float32), labels = try MLMultiArray(shape: [1, 2], dataType: .int32)
-            let xy = [(o.x - o.rx) / Double(w), (o.y - o.ry) / Double(h), (o.x + o.rx) / Double(w), (o.y + o.ry) / Double(h)]
+            let s = Double(side)
+            let xy: [Double] = [(o.x - o.rx - Double(ox)) / s, (o.y - o.ry - Double(oy)) / s, (o.x + o.rx - Double(ox)) / s, (o.y + o.ry - Double(oy)) / s]
             for i in 0..<4 { points[i] = NSNumber(value: xy[i] * 1024) }
             labels[0] = 2; labels[1] = 3
             let prompt = try prompter.prediction(from: MLDictionaryFeatureProvider(dictionary: ["points": points, "labels": labels]))
@@ -478,21 +528,39 @@ private struct Splitter {
             guard let masks = out.featureValue(for: "low_res_masks")?.multiArrayValue,
                   let scores = out.featureValue(for: "scores")?.multiArrayValue else { throw Failure("SAM output") }
             let best = (0..<3).max { scores[$0].floatValue < scores[$1].floatValue } ?? 0
-            let low = (0..<65536).map { masks[[0, best, $0 / 256, $0 % 256] as [NSNumber]].floatValue > 0 }
-            return (0..<(w * h)).map { low[($0 / w) * 256 / h * 256 + ($0 % w) * 256 / w] }
+            let low: [Float] = (0..<65536).map { masks[[0, best, $0 / 256, $0 % 256] as [NSNumber]].floatValue }
+            return (0..<(w * h)).map { p -> Bool in        // smooth (bilinear) edges instead of 256 px blocks
+                let cx = p % w - ox, cy = p / w - oy
+                guard cx >= 0, cy >= 0, cx < side, cy < side else { return false }
+                let x: Float = max(0, min(254.99, (Float(cx) + 0.5) * 256 / Float(side) - 0.5))
+                let y: Float = max(0, min(254.99, (Float(cy) + 0.5) * 256 / Float(side) - 0.5))
+                let i = Int(y) * 256 + Int(x), fx = x - Float(Int(x)), fy = y - Float(Int(y))
+                let top: Float = low[i] * (1 - fx) + low[i + 1] * fx
+                let bottom: Float = low[i + 256] * (1 - fx) + low[i + 257] * fx
+                return top * (1 - fy) + bottom * fy > 0
+            }
         }
     }
 
     func run() throws -> (URL, [PartLayer], Int) {
         var covered = [Bool](repeating: false, count: w * h)
         var copy = self
+        if hard { for i in stride(from: 3, to: copy.px.count, by: 4) { copy.px[i] = copy.px[i] > 127 ? 255 : 0 } }
         try? FileManager.default.removeItem(at: debugDir)
         try FileManager.default.createDirectory(at: debugDir, withIntermediateDirectories: true)
         try autoreleasepool { try copy.split(try load("Parts")) }
         var ovals = copy.features(), names = Splitter.names, sharp: [Int: [Bool]] = [:]
         var dropped: [Oval] = []
         let flat: [(Int, Oval)] = (4...7).flatMap { id in (ovals[id] ?? []).map { (id, $0) } }
-        let masks = try autoreleasepool { try copy.samMasks(flat.map { $0.1 }) }
+        let hair: Oval? = copy.box([8]).map { b in (Double(b.0 + b.2) / 2, Double(b.1 + b.3) / 2, Double(b.2 - b.0) / 2, Double(b.3 - b.1) / 2) }
+        let masks = try autoreleasepool { try copy.samMasks(flat.map { $0.1 } + (hair.map { [$0] } ?? [])) }
+        if hair != nil, let m = masks.last {          // add thin strands SAM sees right next to the parsed hair
+            let face = copy.part.filter { $0 == 3 }.count
+            if (0..<(w * h)).filter({ m[$0] && copy.part[$0] == 3 }).count * 10 < face * 3 {
+                let near = copy.dilate(copy.part.map { $0 == 8 }, steps: 12) { copy.part[$0] == 1 || copy.part[$0] == 3 }
+                for p in 0..<(w * h) where near[p] && m[p] { copy.part[p] = 8 }
+            }
+        }
         for (i, item) in flat.enumerated() {
             let (id, o) = item
             var inside: [Int] = [], area = 0
@@ -502,6 +570,7 @@ private struct Splitter {
             for p in inside { m[p] = true }
             sharp[id] = m
         }
+        for id in Array(sharp.keys) { sharp[id] = copy.closed(sharp[id]!, max(2, w / 300)) }
         // Rigging groups instead of 1-2 px layers
         let faceArea = max(1, copy.part.filter { $0 == 3 }.count)
         if let m = sharp[5], m.filter({ $0 }).count < faceArea / 400 {
@@ -532,7 +601,7 @@ private struct Splitter {
                         copy.each(o, 1.15) { p, d in
                             if avoidHair && (copy.part[p] == 0 || copy.part[p] == 8) { return }
                             if let m = sharp[id], !m[p] { return }
-                            let a = Int(Double(copy.px[p * 4 + 3]) * min(1, (1.15 - d) / 0.3))
+                            let a = copy.hard ? Int(copy.px[p * 4 + 3]) : Int(Double(copy.px[p * 4 + 3]) * min(1, (1.15 - d) / 0.3))
                             if a > 0 {
                                 for c in 0..<3 { layer[p * 4 + c] = copy.px[p * 4 + c] }
                                 layer[p * 4 + 3] = UInt8(a); taken += 1
@@ -544,13 +613,16 @@ private struct Splitter {
             if id <= 3 {
                 var raw = copy.hidden(id, ovals)
                 if id == 3 { for o in dropped { copy.each(o, 1.3) { p, _ in raw[p] = false } } }
-                var wide = raw
-                for _ in 0..<4 {
-                    let last = wide
-                    for p in 0..<(w * h) where !last[p] && copy.part[p] > id && copy.around(p).contains(where: { last[$0] }) { wide[p] = true }
+                if id <= 1 {          // body and back hair: only the strip hidden next to what is visible
+                    let near = copy.dilate(copy.part.map { $0 == id }, steps: max(24, w / 24)) { copy.part[$0] > id }
+                    for p in 0..<(w * h) where !near[p] { raw[p] = false }
                 }
-                try copy.debugMask(raw, "\(id)-1-raw-mask"); try copy.debugMask(wide, "\(id)-2-dilated-mask")
-                try copy.redraw(&layer, id: id, hole: wide, lama: lama)
+                let paste = copy.dilate(raw, steps: 3) { copy.part[$0] >= id }
+                // LaMa must not see hair or outlines next to the hole, so its mask is 12-18 px wider
+                var erase = copy.dilate(raw, steps: min(18, max(12, w / 110))) { copy.part[$0] >= 0 }
+                if (0..<(w * h)).filter({ copy.part[$0] == id && !erase[$0] }).count < 200 { erase = paste }
+                try copy.debugMask(raw, "\(id)-1-raw-mask"); try copy.debugMask(erase, "\(id)-2-dilated-mask")
+                try copy.redraw(&layer, id: id, hole: paste, erase: erase, lama: lama)
             }
             for p in 0..<(w * h) where layer[p * 4 + 3] > 250 { covered[p] = true }
             copy.finish(&layer)
@@ -590,6 +662,17 @@ private extension Data {
 }
 
 // MARK: - Screen
+/// Whole-number nearest-neighbour enlargement so small sprites can be read without blurring.
+private func nearestScaled(_ image: UIImage) -> UIImage {
+    let w = image.size.width * image.scale, h = image.size.height * image.scale
+    let k = max(1, (1024 / max(w, h, 1)).rounded(.down))
+    let f = UIGraphicsImageRendererFormat(); f.scale = 1; f.opaque = false
+    return UIGraphicsImageRenderer(size: CGSize(width: w * k, height: h * k), format: f).image { c in
+        c.cgContext.interpolationQuality = .none
+        image.draw(in: CGRect(x: 0, y: 0, width: w * k, height: h * k))
+    }
+}
+
 struct PartsStudioView: View {
     var resume: UUID? = nil
     @State private var projectID = UUID()
@@ -603,6 +686,7 @@ struct PartsStudioView: View {
     @State private var status = ""
     @State private var busy = false
     @State private var sharpen = true
+    @State private var pixelArt = false
 
     var body: some View {
         ZStack {
@@ -619,7 +703,8 @@ struct PartsStudioView: View {
                         Button("Download models") { ask = true }.buttonStyle(.bordered).disabled(busy)
                     } else {
                         if let s = source { Image(uiImage: s).resizable().scaledToFit().frame(maxHeight: 280) }
-                        Toggle("Upscale small images first", isOn: $sharpen).disabled(busy)
+                        Toggle("Upscale small images first", isOn: $sharpen).disabled(busy || pixelArt)
+                        Toggle("Pixel art (hard edges)", isOn: $pixelArt).disabled(busy)
                         Button("Make Layers", action: make).buttonStyle(.bordered).disabled(source == nil || busy)
                     }
                     if busy { ProgressView() }
@@ -695,13 +780,16 @@ struct PartsStudioView: View {
     func make() {
         guard let img = source else { return }
         busy = true; parts = []; psd = nil; status = "Upscaling, splitting and redrawing on your iPhone…"
-        let up = sharpen
+        let pixel = pixelArt, up = sharpen && !pixelArt
         Task { @MainActor in
             do {
                 let (file, layers, gaps, note) = try await Task.detached(priority: .userInitiated) { () -> (URL, [PartLayer], Int, String) in
                     var input = img, note = ""
+                    if pixel { input = nearestScaled(img) }
                     if up { do { input = try upscale(img) } catch { note = " Upscaler failed: \(error.localizedDescription)" } }
-                    let (file, layers, gaps) = try Splitter(input).run()
+                    var splitter = try Splitter(input)
+                    splitter.hard = pixel
+                    let (file, layers, gaps) = try splitter.run()
                     return (file, layers, gaps, note)
                 }.value
                 projectID = UUID(); psd = file; parts = layers; save(); status = "\(layers.count) layers, \(gaps) uncovered pixels.\(note)"
