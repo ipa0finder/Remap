@@ -14,7 +14,7 @@ extension ExportOptions {
     /// Twixtor defaults: optical-flow synthesis along the project's speed graph / curve, source frame rate.
     static var twixtor: ExportOptions {
         var o = ExportOptions()
-        o.mode = .flow
+        o.mode = .rife
         o.outputFPS = 0
         return o
     }
@@ -125,7 +125,6 @@ struct FlowframesPage: View {
         VStack(alignment: .leading, spacing: 8) {
             exportLabel("Scene cuts")
             ExportToggle(title: "Scene-cut protection", isOn: $opts.sceneCuts, sub: "Hard cuts, flashes and whip-cuts hold a frame instead of morphing between unrelated shots.")
-            ExportToggle(title: "Hold fast drawing swaps", isOn: $opts.holdSwaps, sub: "Holds a frame when drawings change very fast. Can make busy action step: leave off for smooth motion.")
             if opts.sceneCuts {
                 HStack {
                     Text("Sensitivity").font(.system(size: 12)).opacity(0.6)
@@ -138,12 +137,7 @@ struct FlowframesPage: View {
     private var heldSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             exportLabel("Held frames (anime on 2s / 3s)")
-            HoldRanges(holds: $opts.holds)
-            Toggle("Hold new drawings (stops ghosting)", isOn: $opts.holdRedraws).font(.system(size: 14))
             Toggle("Save frames around cuts (audit)", isOn: $opts.auditCuts).font(.system(size: 14))
-            ExportToggle(title: "Precut: strip dead frames first", isOn: $opts.precut, sub: "Removes duplicate and non-moving frames before the AI runs, then paces the unique drawings evenly. Best for anime on 2s/3s, with 120 or 240 fps.")
-            ExportToggle(title: "Auto-detect held frames", isOn: $opts.autoDedupe, sub: "De-duplicates by itself when the clip is drawn on 2s/3s. Removes the stutter, keeps every unique drawing.")
-            ExportToggle(title: "De-duplicate frames", isOn: $opts.dedupe, sub: "Force it on even if no held frames are detected.")
             ExportToggle(title: "Lock camera pans", isOn: $opts.panLock, sub: "Pans move as one rigid layer, so lines stay straight and clouds do not stretch.")
         }
     }
