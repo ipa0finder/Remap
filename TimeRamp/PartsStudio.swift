@@ -307,7 +307,7 @@ private struct Splitter {
         }
         let left: Oval = found(6, { $0 < mid }) ?? (mid - fw * 0.22, top + fh * 0.5, fw * 0.15, fh * 0.1)
         let right: Oval = found(6, { $0 >= mid }) ?? (mid + fw * 0.22, top + fh * 0.5, fw * 0.15, fh * 0.1)
-        let brows: [Oval] = [left, right].map { e -> Oval in (e.x, e.y - e.ry * 1.35, e.rx, max(fh * 0.055, e.ry * 0.45)) }
+        let brows: [Oval] = [left, right].map { e -> Oval in (e.x, e.y - e.ry * 2.3, e.rx * 1.1, max(fh * 0.1, e.ry * 1.1)) }
         let mouth: Oval = found(4, { _ in true }) ?? (mid, top + fh * 0.82, fw * 0.14, fh * 0.07)
         let ey = (left.y + right.y) / 2
         let nose: Oval = ((left.x + right.x) / 2, ey + (mouth.y - ey) * 0.55, fw * 0.08, fh * 0.09)
@@ -402,6 +402,35 @@ private struct Splitter {
             }
             front = next
         }
+    }
+
+    /// Mouth, nose and brows are thin lines: take whatever differs from skin, minus hair strands running through.
+    func lineArt(_ list: [Oval]) -> [UInt8] {
+        let skin = (0..<3).map { c -> Int in
+            let v = (0..<(w * h)).filter { part[$0] == 3 }.map { Int(px[$0 * 4 + c]) }.sorted()
+            return v.isEmpty ? 200 : v[v.count / 2]
+        }
+        func ink(_ p: Int) -> Bool { px[p * 4 + 3] > 0 && abs(Int(px[p * 4]) - skin[0]) + abs(Int(px[p * 4 + 1]) - skin[1]) + abs(Int(px[p * 4 + 2]) - skin[2]) > 60 }
+        var keep = [Bool](repeating: false, count: w * h), strand = keep
+        for o in list {
+            each(o, 1.1) { p, _ in if ink(p) { keep[p] = true } }
+            let top = max(0, Int(o.y - 2 * o.ry)), bottom = min(h - 1, Int(o.y + 2 * o.ry))
+            for x in stride(from: max(0, Int(o.x - 1.1 * o.rx)), through: min(w - 1, Int(o.x + 1.1 * o.rx)), by: 1) {
+                var start = top
+                for y in stride(from: top, through: bottom + 1, by: 1) {
+                    if y <= bottom && ink(y * w + x) { continue }
+                    if Double(y - start) > o.ry * 1.2 {           // a tall run is hair, not a brow or lip
+                        for k in start..<y { for dx in -4...4 where x + dx >= 0 && x + dx < w { strand[k * w + x + dx] = true } }
+                    }
+                    start = y + 1
+                }
+            }
+        }
+        for p in 0..<(w * h) where strand[p] { keep[p] = false }
+        keep = dilate(keep, steps: 2) { px[$0 * 4 + 3] > 0 && !strand[$0] }
+        var out = [UInt8](repeating: 0, count: w * h * 4)
+        for p in 0..<(w * h) where keep[p] { for c in 0..<4 { out[p * 4 + c] = px[p * 4 + c] } }
+        return out
     }
 
     /// Grows a mask by `steps` pixels, only into pixels that `allow` accepts.
@@ -573,14 +602,6 @@ private struct Splitter {
         for id in Array(sharp.keys) { sharp[id] = copy.closed(sharp[id]!, max(2, w / 300)) }
         // Rigging groups instead of 1-2 px layers
         let faceArea = max(1, copy.part.filter { $0 == 3 }.count)
-        if let m = sharp[5], m.filter({ $0 }).count < faceArea / 400 {
-            dropped = ovals[5] ?? []; ovals[5] = nil; sharp[5] = nil
-            for p in 0..<(w * h) where copy.part[p] == 5 { copy.part[p] = 3 }
-        }
-        if let m = sharp[7], m.filter({ $0 }).count < faceArea / 300 {
-            ovals[6] = (ovals[6] ?? []) + (ovals[7] ?? []); ovals[7] = nil; sharp[6] = nil; sharp[7] = nil; names[6] = "Eyes and Brows"
-            for p in 0..<(w * h) where copy.part[p] == 7 { copy.part[p] = 6 }
-        }
         if copy.part.filter({ $0 == 0 }).count < faceArea / 20 {
             names[8] = "Hair"
             for p in 0..<(w * h) where copy.part[p] == 0 { copy.part[p] = 8 }
@@ -593,7 +614,9 @@ private struct Splitter {
             for p in 0..<(w * h) where copy.part[p] == id {
                 for c in 0..<4 { layer[p * 4 + c] = copy.px[p * 4 + c] }
             }
-            if let list = ovals[id] {            // feathered feature region, never left empty
+            if [4, 5, 7].contains(id), let list = ovals[id] {
+                layer = copy.lineArt(list)
+            } else if let list = ovals[id] {            // feathered feature region, never left empty
                 layer = [UInt8](repeating: 0, count: w * h * 4)
                 var taken = 0
                 for avoidHair in [true, false] where taken < 20 {
@@ -626,7 +649,14 @@ private struct Splitter {
             }
             for p in 0..<(w * h) where layer[p * 4 + 3] > 250 { covered[p] = true }
             copy.finish(&layer)
-            let name = names[id]
+            var sides = [(names[id], layer)]
+            if id == 6 || id == 7, let face = copy.box([3]) {      // split at the middle of the face
+                let mid = (face.0 + face.2) / 2
+                var left = layer, right = layer
+                for i in 0..<(w * h) { if i % w < mid { right[i * 4 + 3] = 0 } else { left[i * 4 + 3] = 0 } }
+                sides = [(names[id] + " L", left), (names[id] + " R", right)]
+            }
+            for (name, layer) in sides {
             let image = UIImage(cgImage: try makeImage(layer, w, h))
             let url = tmp.appendingPathComponent("\(name).png")
             try image.pngData()?.write(to: url)
@@ -640,6 +670,7 @@ private struct Splitter {
             while label.count % 4 != 0 { label.append(0) }
             records.be32(8 + label.count); records.be32(0); records.be32(0); records.append(contentsOf: label)
             for c in [3, 0, 1, 2] { planes.be16(0); planes.append(contentsOf: stride(from: c, to: layer.count, by: 4).map { layer[$0] }) }
+            }
         }
         var info = Data()
         info.be16(-parts.count); info.append(records); info.append(planes)
