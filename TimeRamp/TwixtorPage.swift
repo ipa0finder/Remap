@@ -135,7 +135,7 @@ struct TwixtorPage: View {
     private var synthSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             exportLabel("Interpolation mode")
-            SegmentedChips(options: [("Optical flow", ExportOptions.Mode.flow), ("AI (RIFE)", ExportOptions.Mode.anime), ("Frame blend", ExportOptions.Mode.blend)], selection: Binding(get: { opts.mode == .rife ? .anime : opts.mode }, set: { opts.mode = $0 }))
+            SegmentedChips(options: [("AI (RIFE)", ExportOptions.Mode.rife), ("Frame blend", ExportOptions.Mode.blend)], selection: Binding(get: { opts.mode == .rife ? .anime : opts.mode }, set: { opts.mode = $0 }))
             Text(opts.mode == .rife || opts.mode == .anime ? "AI runs only on the slow-motion parts of your ramp. Fast parts keep the clean source frames." : "Fast optical flow on the CPU and Vision. No neural network.")
                 .font(.system(size: 12)).foregroundColor(Color.white.opacity(0.55))
             if opts.mode == .flow {
@@ -144,8 +144,6 @@ struct TwixtorPage: View {
             }
             ExportToggle(title: "Lock camera pans", isOn: $opts.panLock, sub: "Whole-frame pans are shifted as one rigid layer.")
             ExportToggle(title: "Scene-cut protection", isOn: $opts.sceneCuts, sub: "Never warp or blur across a hard cut.")
-            ExportToggle(title: "Hold fast drawing swaps", isOn: $opts.holdSwaps, sub: "Holds a frame when drawings change very fast. Can make busy action step: leave off for smooth motion.")
-            ExportToggle(title: "Skip synthesis when speeding up", isOn: $opts.aiOnlyWhenSlow, sub: "Fast parts use the nearest source frame.")
             exportLabel("Output frame rate")
             SegmentedChips(options: [("Source", 0.0), ("2×", -2.0), ("4×", -4.0), ("30", 30.0), ("60", 60.0), ("120", 120.0)], selection: $opts.outputFPS)
             if opts.mode == .rife || opts.mode == .anime {
