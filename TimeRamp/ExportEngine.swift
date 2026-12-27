@@ -18,11 +18,11 @@ struct ExportOptions: Equatable {
     var outputFPS: Double = 0            // 0 = match source, > 0 = fixed fps, < 0 = multiple of the source fps (-2 = 2x)
     var sceneCuts = true
     var cutSensitivity = 0.15            // mean luma delta that counts as a hard cut
-    var dedupe = false                   // anime on 2s/3s: stretch interpolation across unique frames
+    var dedupe = true                   // anime on 2s/3s: stretch interpolation across unique frames
     var panLock = true                   // camera pans are shifted as one rigid layer (no RIFE wobble on lines)
     var autoDedupe = true                // switch de-duplication on by itself when the clip is drawn on 2s/3s
     var dupThreshold = 0.004
-    var aiOnlyWhenSlow = true            // frames that already land on a new source frame use that frame, no synthesis
+    var aiOnlyWhenSlow = false            // frames that already land on a new source frame use that frame, no synthesis
     var includeAudio = true              // audio follows the retiming: reversed, frozen (silent) and speed-changed like the video
     var motionBlur = false               // optical-flow blur: every pixel is smeared along its own motion
     var shutterAngle = 180.0             // blur length, degrees 45...360 (360 = a full frame interval)
@@ -690,7 +690,6 @@ final class ExportJob: ObservableObject {
         var rifeFailed = false
         var rifeError = ""
         var snapped = 0, auditSaved = 0, redrawHolds = 0
-        let swapGate = SwapGate()
         let auditContext = CIContext()
         CutAudit.reset()
         DispatchQueue.main.async { self.badge = "" }
@@ -827,16 +826,11 @@ final class ExportJob: ObservableObject {
                         panFrames += 1
                     }
                 }
-                if !done && opts.holdRedraws && rife != nil && swapGate.isRedraw(fa, fb, key: (Int64(plan.a) << 32) | Int64(plan.b)) {
-                    Blender.blend(fa, fb, t: plan.t < 0.5 ? 0 : 1, into: dstBuf)     // nearest real drawing
-                    done = true; redrawHolds += 1
-                }
                 if !done, let r = rife, !rifeFailed {
                     r.pairKey = (Int64(plan.a) << 32) | Int64(plan.b)
                     do {
                         try r.interpolate(from: fa, to: fb, t: plan.t, output: dstBuf); done = true; aiFrames += 1
                         if opts.warpGuard { let g = warpTool.apply(synth: dstBuf, a: fa, b: fb, t: Double(plan.t), key: (plan.a, plan.b)); guardBad += g.0; guardAll += g.1
-                            if g.1 > 0 && Double(g.0) / Double(g.1) > 0.15 { Blender.blend(fa, fb, t: plan.t < 0.5 ? 0 : 1, into: dstBuf); snapped += 1 }   // whole frame to the nearest real one
                         }
                     }
                     catch { throw ExportError(message: "RIFE failed on frame \(n - n0 + 1): \(error.localizedDescription). Export stopped.") }
