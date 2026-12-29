@@ -73,8 +73,10 @@ private struct Failure: LocalizedError {
 
 // MARK: - Model download (runs once, then everything is offline)
 private enum ModelStore {
-    static let sizeText = "about 0.7 GB"
-    static let models: [(String, String)] = [("Parts", "VioletXF/manga-character-parts-coreml"), ("LaMa", "singletonstudio/LaMa-CoreML")] + ["ImageEncoder", "PromptEncoder", "MaskDecoder"].map { ("SAM2_1Large\($0)FLOAT16", "apple/coreml-sam2.1-large") }
+    static var tier: Int { min(2, max(0, UserDefaults.standard.integer(forKey: "partsTier"))) }
+    static var sam: String { ["Small", "BasePlus", "Large"][tier] }
+    static var sizeText: String { ["about 0.33 GB", "about 0.4 GB", "about 0.7 GB"][tier] }
+    static var models: [(String, String)] { [("Parts", "VioletXF/manga-character-parts-coreml"), ("LaMa", "singletonstudio/LaMa-CoreML")] + ["ImageEncoder", "PromptEncoder", "MaskDecoder"].map { ("SAM2_1\(ModelStore.sam)\($0)FLOAT16", "apple/coreml-sam2.1-\(ModelStore.sam.lowercased())") } }
     static var dir: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("PartsModels") }
     static func compiled(_ n: String) -> URL { dir.appendingPathComponent("\(n).mlmodelc") }
     static var installed: Bool { (models.map { $0.0 } + ["Upscale"]).allSatisfy { FileManager.default.fileExists(atPath: compiled($0).path) } }
@@ -82,7 +84,6 @@ private enum ModelStore {
     static func install(status: @MainActor (String) -> Void) async throws {
         let fm = FileManager.default
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        for part in ["ImageEncoder", "PromptEncoder", "MaskDecoder"] { try? fm.removeItem(at: compiled("SAM2_1Small\(part)FLOAT16")) }
         for (name, repo) in models where !fm.fileExists(atPath: compiled(name).path) {
             let pack = fm.temporaryDirectory.appendingPathComponent("\(name).mlpackage")
             try? fm.removeItem(at: pack)
@@ -131,6 +132,7 @@ private func makeImage(_ px: [UInt8], _ w: Int, _ h: Int, gray: Bool = false) th
 }
 
 private struct Splitter {
+    var cutStrands = false
     var hard = false              // pixel art: no soft edges, repaint in the source palette
     let w: Int, h: Int
     var px: [UInt8]              // RGBA; alpha 0 = background
@@ -433,6 +435,92 @@ private struct Splitter {
         return out
     }
 
+    /// Splits one eye into layers. Hidden parts of the iris and eye white are filled with their flat colour.
+    func eyeLayers(_ o: Oval, _ side: String) -> [(String, [UInt8])] {
+        let skin = (0..<3).map { c -> Int in
+            let v = (0..<(w * h)).filter { part[$0] == 3 }.map { Int(px[$0 * 4 + c]) }.sorted()
+            return v.isEmpty ? 200 : v[v.count / 2]
+        }
+        var ink = [Bool](repeating: false, count: w * h), white = ink
+        each(o, 1.15) { p, _ in
+            guard px[p * 4 + 3] > 0 else { return }
+            let c = (0..<3).map { Int(px[p * 4 + $0]) }
+            if c.min()! > 185 && c.max()! - c.min()! < 30 { white[p] = true }
+            else if part[p] != 0 && part[p] != 8 && abs(c[0] - skin[0]) + abs(c[1] - skin[1]) + abs(c[2] - skin[2]) > 60 { ink[p] = true }
+        }
+        // the iris is the tallest solid run of ink
+        var cx = Int(o.x), cy = Int(o.y), tall = 0
+        for x in stride(from: max(0, Int(o.x - o.rx)), through: min(w - 1, Int(o.x + o.rx)), by: 1) {
+            var run = 0
+            for y in stride(from: max(0, Int(o.y - 1.2 * o.ry)), through: min(h - 1, Int(o.y + 1.2 * o.ry)), by: 1) {
+                run = ink[y * w + x] ? run + 1 : 0
+                if run > tall { tall = run; cx = x; cy = y - run / 2 }
+            }
+        }
+        let radius = Double(max(2, tall / 2))
+        let iris: Oval = (Double(cx), Double(cy), radius, radius)
+        var disc = [Bool](repeating: false, count: w * h)
+        each(iris, 1) { p, _ in disc[p] = true }
+        func middle(_ list: [Int]) -> [UInt8] {
+            (0..<3).map { c -> UInt8 in
+                let v = list.map { px[$0 * 4 + c] }.sorted()
+                return v.isEmpty ? (c == 0 ? 40 : 40) : v[v.count / 2]
+            }
+        }
+        let irisColour = middle((0..<(w * h)).filter { disc[$0] && ink[$0] })
+        let whiteColour = middle((0..<(w * h)).filter { white[$0] && !disc[$0] })
+        var sclera = [UInt8](repeating: 0, count: w * h * 4), full = sclera, pupil = sclera, lash = sclera, lower = sclera
+        func copy(_ p: Int, _ out: inout [UInt8]) { for c in 0..<4 { out[p * 4 + c] = px[p * 4 + c] } }
+        func flat(_ p: Int, _ colour: [UInt8], _ out: inout [UInt8]) { for c in 0..<3 { out[p * 4 + c] = colour[c] }; out[p * 4 + 3] = 255 }
+        // eye white: everything between the top and bottom of white or iris in each column
+        for x in stride(from: max(0, Int(o.x - 1.15 * o.rx)), through: min(w - 1, Int(o.x + 1.15 * o.rx)), by: 1) {
+            let rows = (0..<h).filter { white[$0 * w + x] || (disc[$0 * w + x] && ink[$0 * w + x]) }
+            if let a = rows.first, let b = rows.last { for y in a...b { flat(y * w + x, whiteColour, &sclera) } }
+        }
+        for p in 0..<(w * h) {
+            if disc[p] { if ink[p] { copy(p, &full) } else { flat(p, irisColour, &full) } }
+            let dx = Double(p % w - cx), dy = Double(p / w - cy)
+            if disc[p] && (dx * dx + dy * dy <= radius * radius * 0.25 || white[p]) && (ink[p] || white[p]) { copy(p, &pupil) }
+            if ink[p] && !disc[p] { if p / w < cy { copy(p, &lash) } else { copy(p, &lower) } }
+        }
+        return [("eyewhite-" + side, sclera), ("iris-" + side, full), ("pupil-" + side, pupil),
+                ("lower-eyelid-" + side, lower), ("upper-eyelash-" + side, lash)]
+    }
+
+    /// Numbered strands are the thin tips left over when the thick hair mass is opened away.
+    func strands(_ layer: [UInt8]) -> [(String, [UInt8])] {
+        let hair = (0..<(w * h)).map { layer[$0 * 4 + 3] > 0 }
+        let radius = max(8, w / 60)
+        var core = hair
+        var set = (0..<(w * h)).filter { core[$0] }
+        for _ in 0..<radius {
+            let edge = set.filter { p in around(p).contains { !core[$0] } }
+            for p in edge { core[p] = false }
+            set = set.filter { core[$0] }
+        }
+        core = dilate(core, steps: radius + 2) { hair[$0] }
+        var seen = core, pieces: [[Int]] = []
+        for start in 0..<(w * h) where hair[start] && !seen[start] {
+            var queue = [start], head = 0
+            seen[start] = true
+            while head < queue.count {
+                for n in around(queue[head]) where hair[n] && !seen[n] { seen[n] = true; queue.append(n) }
+                head += 1
+            }
+            if queue.count > w * h / 4000 { pieces.append(queue) } else { for p in queue { core[p] = true } }
+        }
+        pieces.sort { (a: [Int], b: [Int]) -> Bool in a.map { $0 % w }.reduce(0, +) / a.count < b.map { $0 % w }.reduce(0, +) / b.count }
+        var base = layer
+        for piece in pieces { for p in piece { base[p * 4 + 3] = 0 } }
+        var result = [("Hair base", base)]
+        for (i, piece) in pieces.prefix(20).enumerated() {
+            var out = [UInt8](repeating: 0, count: w * h * 4)
+            for p in piece { for c in 0..<4 { out[p * 4 + c] = layer[p * 4 + c] } }
+            result.append((String(format: "Hair strand %02d", i + 1), out))
+        }
+        return result
+    }
+
     /// Grows a mask by `steps` pixels, only into pixels that `allow` accepts.
     func dilate(_ mask: [Bool], steps: Int, allow: (Int) -> Bool) -> [Bool] {
         var out = mask
@@ -533,12 +621,12 @@ private struct Splitter {
         }
         let picture = try makeImage(crop, side, side)
         let image: MLFeatureProvider = try autoreleasepool {
-            let encoder = try load("SAM2_1LargeImageEncoderFLOAT16")
+            let encoder = try load("SAM2_1\(ModelStore.sam)ImageEncoderFLOAT16")
             guard let c = encoder.modelDescription.inputDescriptionsByName["image"]?.imageConstraint else { throw Failure("SAM encoder input") }
             let value = try MLFeatureValue(cgImage: picture, constraint: c, options: [.cropAndScale: VNImageCropAndScaleOption.scaleFill.rawValue])
             return try encoder.prediction(from: MLDictionaryFeatureProvider(dictionary: ["image": value]))
         }
-        let prompter = try load("SAM2_1LargePromptEncoderFLOAT16"), decoder = try load("SAM2_1LargeMaskDecoderFLOAT16")
+        let prompter = try load("SAM2_1\(ModelStore.sam)PromptEncoderFLOAT16"), decoder = try load("SAM2_1\(ModelStore.sam)MaskDecoderFLOAT16")
         return try boxes.map { o -> [Bool] in
             let points = try MLMultiArray(shape: [1, 2, 2], dataType: .float32), labels = try MLMultiArray(shape: [1, 2], dataType: .int32)
             let s = Double(side)
@@ -650,26 +738,36 @@ private struct Splitter {
             for p in 0..<(w * h) where layer[p * 4 + 3] > 250 { covered[p] = true }
             copy.finish(&layer)
             var sides = [(names[id], layer)]
-            if id == 6 || id == 7, let face = copy.box([3]) {      // split at the middle of the face
+            if id == 6, let list = ovals[6] {
+                sides = zip(list.sorted { $0.x < $1.x }, ["l", "r"]).flatMap { copy.eyeLayers($0.0, $0.1) }
+            } else if id == 7, let face = copy.box([3]) {
                 let mid = (face.0 + face.2) / 2
                 var left = layer, right = layer
                 for i in 0..<(w * h) { if i % w < mid { right[i * 4 + 3] = 0 } else { left[i * 4 + 3] = 0 } }
-                sides = [(names[id] + " L", left), (names[id] + " R", right)]
+                sides = [("eyebrow-l", left), ("eyebrow-r", right)]
+            } else if id == 8 && cutStrands {
+                sides = copy.strands(layer)
             }
             for (name, layer) in sides {
             let image = UIImage(cgImage: try makeImage(layer, w, h))
             let url = tmp.appendingPathComponent("\(name).png")
             try image.pngData()?.write(to: url)
-            parts.append(PartLayer(name: name, image: image, url: url))
+            parts.append(PartLayer(name: name, image: UIImage(contentsOfFile: url.path) ?? image, url: url))
             // PSD layer record (full canvas, uncompressed)
-            for v in [0, 0, h, w] { records.be32(v) }
+            var x0 = w, y0 = h, x1 = 0, y1 = 0
+            for i in 0..<(w * h) where layer[i * 4 + 3] > 0 {
+                x0 = min(x0, i % w); x1 = max(x1, i % w + 1); y0 = min(y0, i / w); y1 = max(y1, i / w + 1)
+            }
+            if x1 == 0 { x0 = 0; y0 = 0; x1 = 1; y1 = 1 }
+            let area = (x1 - x0) * (y1 - y0)
+            for v in [y0, x0, y1, x1] { records.be32(v) }
             records.be16(4)
-            for ch in [-1, 0, 1, 2] { records.be16(ch); records.be32(w * h + 2) }
+            for ch in [-1, 0, 1, 2] { records.be16(ch); records.be32(area + 2) }
             records.append(contentsOf: Array("8BIMnorm".utf8)); records.append(contentsOf: [255, 0, 0, 0])
             var label = [UInt8(name.utf8.count)] + Array(name.utf8)
             while label.count % 4 != 0 { label.append(0) }
             records.be32(8 + label.count); records.be32(0); records.be32(0); records.append(contentsOf: label)
-            for c in [3, 0, 1, 2] { planes.be16(0); planes.append(contentsOf: stride(from: c, to: layer.count, by: 4).map { layer[$0] }) }
+            for c in [3, 0, 1, 2] { planes.be16(0); for y in y0..<y1 { for x in x0..<x1 { planes.append(layer[(y * w + x) * 4 + c]) } } }
             }
         }
         var info = Data()
@@ -718,6 +816,8 @@ struct PartsStudioView: View {
     @State private var busy = false
     @State private var sharpen = true
     @State private var pixelArt = false
+    @State private var cutHair = false
+    @AppStorage("partsTier") private var tier = 0
 
     var body: some View {
         ZStack {
@@ -730,12 +830,18 @@ struct PartsStudioView: View {
                         Spacer()
                         if ready { PhotosPicker("Choose image", selection: $pick, matching: .images).disabled(busy) }
                     }
+                    Picker("Model quality", selection: $tier) {
+                        Text("Small").tag(0); Text("Medium").tag(1); Text("Large").tag(2)
+                    }
+                    .pickerStyle(.segmented).disabled(busy)
+                    .onChange(of: tier) { _ in ready = ModelStore.installed; status = "" }
                     if !ready {
                         Button("Download models") { ask = true }.buttonStyle(.bordered).disabled(busy)
                     } else {
                         if let s = source { Image(uiImage: s).resizable().scaledToFit().frame(maxHeight: 280) }
                         Toggle("Upscale small images first", isOn: $sharpen).disabled(busy || pixelArt)
                         Toggle("Pixel art (hard edges)", isOn: $pixelArt).disabled(busy)
+                        Toggle("Cut hair strands", isOn: $cutHair).disabled(busy)
                         Button("Make Layers", action: make).buttonStyle(.bordered).disabled(source == nil || busy)
                     }
                     if busy { ProgressView() }
@@ -811,7 +917,7 @@ struct PartsStudioView: View {
     func make() {
         guard let img = source else { return }
         busy = true; parts = []; psd = nil; status = "Upscaling, splitting and redrawing on your iPhone…"
-        let pixel = pixelArt, up = sharpen && !pixelArt
+        let strandCut = cutHair, pixel = pixelArt, up = sharpen && !pixelArt
         Task { @MainActor in
             do {
                 let (file, layers, gaps, note) = try await Task.detached(priority: .userInitiated) { () -> (URL, [PartLayer], Int, String) in
@@ -820,6 +926,7 @@ struct PartsStudioView: View {
                     if up { do { input = try upscale(img) } catch { note = " Upscaler failed: \(error.localizedDescription)" } }
                     var splitter = try Splitter(input)
                     splitter.hard = pixel
+                    splitter.cutStrands = strandCut
                     let (file, layers, gaps) = try splitter.run()
                     return (file, layers, gaps, note)
                 }.value
