@@ -1,0 +1,22 @@
+name: inspect-sam31
+# Manual: prints the size, inputs and outputs of every SAM 3.1 FP16 model.
+on: workflow_dispatch
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - run: pip install coremltools huggingface_hub
+      - run: |
+          python - <<'PY'
+          import os, glob, coremltools as ct
+          from huggingface_hub import snapshot_download
+          root = snapshot_download('AllanVester/SAM3.1-CoreML-FP16')
+          print(*sorted(os.listdir(root)), sep='\n')
+          for pkg in sorted(glob.glob(root + '/*.mlpackage')):
+              size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(pkg) for f in fs)
+              spec = ct.utils.load_spec(pkg)
+              print('==', os.path.basename(pkg), size // 1000000, 'MB, spec', spec.specificationVersion)
+              for kind, items in (('in', spec.description.input), ('out', spec.description.output)):
+                  for x in items: print(kind, x.name, str(x.type).replace('\n', ' '))
+          PY
