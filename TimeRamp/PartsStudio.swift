@@ -137,7 +137,7 @@ private struct Splitter {
     let w: Int, h: Int
     var px: [UInt8]              // RGBA; alpha 0 = background
     var part: [Int] = []         // per pixel, -1 = background
-    static let names = ["Back Hair", "Body and clothes", "Neck", "Face", "Mouth", "Nose", "Eyes", "Brows", "Front Hair"]
+    static let names = ["Back Hair", "Body and clothes", "Neck", "Face", "Mouth", "Nose", "Eyes", "Brows", "Front Hair", "Hands and arms"]
     // 19 face-parsing classes -> layer (ears and earrings join Face, glasses join Eyes)
     static let map = [1, 3, 7, 7, 6, 6, 6, 3, 3, 3, 5, 4, 4, 4, 2, 1, 1, 8, 8]
 
@@ -526,6 +526,44 @@ private struct Splitter {
         return result
     }
 
+    /// Cuts speech bubbles: the white area around any recognised text, plus its outline.
+    mutating func removeBubbles() throws {
+        var opaque = px
+        for i in stride(from: 3, to: opaque.count, by: 4) { opaque[i] = 255 }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLanguages = ["en-US"]
+        try VNImageRequestHandler(cgImage: try makeImage(opaque, w, h)).perform([request])
+        func bright(_ p: Int) -> Bool { Int(px[p * 4]) + Int(px[p * 4 + 1]) + Int(px[p * 4 + 2]) > 690 }
+        for text in request.results ?? [] {
+            let b = text.boundingBox
+            var seed = [Bool](repeating: false, count: w * h)
+            for y in max(0, Int((1 - b.maxY) * CGFloat(h)))..<min(h, Int((1 - b.minY) * CGFloat(h))) {
+                for x in max(0, Int(b.minX * CGFloat(w)))..<min(w, Int(b.maxX * CGFloat(w))) { seed[y * w + x] = true }
+            }
+            let inside = dilate(seed, steps: w + h) { bright($0) }
+            if inside.filter({ $0 }).count < w * h * 35 / 100 {     // bigger than this is a background, not a bubble
+                let bubble = dilate(inside, steps: 5) { _ in true }
+                for p in 0..<(w * h) where bubble[p] { px[p * 4 + 3] = 0 }
+            }
+        }
+    }
+
+    /// Boxes around hands Vision can find (it is trained on real hands, so drawn ones may be missed).
+    func handBoxes() throws -> [Oval] {
+        var opaque = px
+        for i in stride(from: 3, to: opaque.count, by: 4) { opaque[i] = 255 }
+        let request = VNDetectHumanHandPoseRequest()
+        request.maximumHandCount = 4
+        try VNImageRequestHandler(cgImage: try makeImage(opaque, w, h)).perform([request])
+        return try (request.results ?? []).compactMap { hand -> Oval? in
+            let points = try hand.recognizedPoints(.all).values.filter { $0.confidence > 0.3 }.map { $0.location }
+            guard points.count > 4, let x0 = points.map({ $0.x }).min(), let x1 = points.map({ $0.x }).max(),
+                  let y0 = points.map({ $0.y }).min(), let y1 = points.map({ $0.y }).max() else { return nil }
+            return (Double(x0 + x1) / 2 * Double(w), (1 - Double(y0 + y1) / 2) * Double(h),
+                    Double(x1 - x0) * 0.65 * Double(w), Double(y1 - y0) * 0.65 * Double(h))
+        }
+    }
+
     /// Grows a mask by `steps` pixels, only into pixels that `allow` accepts.
     func dilate(_ mask: [Bool], steps: Int, allow: (Int) -> Bool) -> [Bool] {
         var out = mask
@@ -670,18 +708,26 @@ private struct Splitter {
         if hard { for i in stride(from: 3, to: copy.px.count, by: 4) { copy.px[i] = copy.px[i] > 127 ? 255 : 0 } }
         try? FileManager.default.removeItem(at: debugDir)
         try FileManager.default.createDirectory(at: debugDir, withIntermediateDirectories: true)
+        try autoreleasepool { try copy.removeBubbles() }
         try autoreleasepool { try copy.split(try load("Parts")) }
         var ovals = copy.features(), names = Splitter.names, sharp: [Int: [Bool]] = [:]
         var dropped: [Oval] = []
         let flat: [(Int, Oval)] = (4...7).flatMap { id in (ovals[id] ?? []).map { (id, $0) } }
         let hair: Oval? = copy.box([8]).map { b in (Double(b.0 + b.2) / 2, Double(b.1 + b.3) / 2, Double(b.2 - b.0) / 2, Double(b.3 - b.1) / 2) }
-        let masks = try autoreleasepool { try copy.samMasks(flat.map { $0.1 } + (hair.map { [$0] } ?? [])) }
-        if hair != nil, let m = masks.last {          // add thin strands SAM sees right next to the parsed hair
+        let hands = (try? copy.handBoxes()) ?? []
+        let masks = try autoreleasepool { try copy.samMasks(flat.map { $0.1 } + (hair.map { [$0] } ?? []) + hands) }
+        if hair != nil {
+            let m = masks[flat.count]          // add thin strands SAM sees right next to the parsed hair
             let face = copy.part.filter { $0 == 3 }.count
             if (0..<(w * h)).filter({ m[$0] && copy.part[$0] == 3 }).count * 10 < face * 3 {
                 let near = copy.dilate(copy.part.map { $0 == 8 }, steps: 12) { copy.part[$0] == 1 || copy.part[$0] == 3 }
                 for p in 0..<(w * h) where near[p] && m[p] { copy.part[p] = 8 }
             }
+        }
+        for m in masks.suffix(hands.count) {          // hands sit in front, so Face is repainted under them
+            let face = copy.part.filter { $0 == 3 }.count
+            let inHand = (0..<(w * h)).filter { m[$0] && copy.part[$0] >= 0 }
+            if inHand.filter({ copy.part[$0] == 3 }).count * 2 < face { for p in inHand { copy.part[p] = 9 } }
         }
         for (i, item) in flat.enumerated() {
             let (id, o) = item
@@ -702,7 +748,7 @@ private struct Splitter {
         let lama = try load("LaMa")                              // SAM is gone by now
         var parts: [PartLayer] = [], records = Data(), planes = Data()
         let tmp = FileManager.default.temporaryDirectory
-        for id in 0..<names.count where !(id == 5 && !dropped.isEmpty) && !(id == 7 && ovals[7] == nil && names[6] != "Eyes") {
+        for id in 0..<names.count where (id != 9 || copy.part.contains(9)) && !(id == 5 && !dropped.isEmpty) && !(id == 7 && ovals[7] == nil && names[6] != "Eyes") {
             var layer = [UInt8](repeating: 0, count: w * h * 4)
             for p in 0..<(w * h) where copy.part[p] == id {
                 for c in 0..<4 { layer[p * 4 + c] = copy.px[p * 4 + c] }
