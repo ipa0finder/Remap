@@ -477,6 +477,8 @@ private struct Splitter {
             let rows = (0..<h).filter { white[$0 * w + x] || (disc[$0 * w + x] && ink[$0 * w + x]) }
             if let a = rows.first, let b = rows.last { for y in a...b { flat(y * w + x, whiteColour, &sclera) } }
         }
+        let whole: Oval = (o.x, o.y, o.rx * 0.8, o.ry * 0.7)
+        each(whole, 1) { p, _ in flat(p, whiteColour, &sclera) }
         for p in 0..<(w * h) {
             if disc[p] { if ink[p] { copy(p, &full) } else { flat(p, irisColour, &full) } }
             let dx = Double(p % w - cx), dy = Double(p / w - cy)
@@ -500,6 +502,9 @@ private struct Splitter {
         }
         core = dilate(core, steps: radius + 2) { hair[$0] }
         var seen = core, pieces: [[Int]] = []
+        var x0 = w, y0 = h, x1 = 0, y1 = 0
+        for p in 0..<(w * h) where hair[p] { x0 = min(x0, p % w); x1 = max(x1, p % w); y0 = min(y0, p / w); y1 = max(y1, p / w) }
+        let smallest = max(1, max(0, x1 - x0) * max(0, y1 - y0) * 15 / 1000)
         for start in 0..<(w * h) where hair[start] && !seen[start] {
             var queue = [start], head = 0
             seen[start] = true
@@ -507,7 +512,7 @@ private struct Splitter {
                 for n in around(queue[head]) where hair[n] && !seen[n] { seen[n] = true; queue.append(n) }
                 head += 1
             }
-            if queue.count > w * h / 4000 { pieces.append(queue) } else { for p in queue { core[p] = true } }
+            if queue.count >= smallest { pieces.append(queue) } else { for p in queue { core[p] = true } }
         }
         pieces.sort { (a: [Int], b: [Int]) -> Bool in a.map { $0 % w }.reduce(0, +) / a.count < b.map { $0 % w }.reduce(0, +) / b.count }
         var base = layer
@@ -817,6 +822,8 @@ struct PartsStudioView: View {
     @State private var sharpen = true
     @State private var pixelArt = false
     @State private var cutHair = false
+    @State private var backdrop = 0
+    @State private var chosen: Set<UUID> = []
     @AppStorage("partsTier") private var tier = 0
 
     var body: some View {
@@ -851,15 +858,21 @@ struct PartsStudioView: View {
                         Button("Save Project", action: save).buttonStyle(.bordered)
                         ShareLink("Share debug PNGs", items: (try? FileManager.default.contentsOfDirectory(at: FileManager.default.temporaryDirectory.appendingPathComponent("parts-debug"), includingPropertiesForKeys: nil)) ?? [])
                     }
+                    if !parts.isEmpty {
+                        Picker("Preview backdrop", selection: $backdrop) {
+                            Text("Checker").tag(0); Text("Light gray").tag(1); Text("White").tag(2); Text("Dark").tag(3)
+                        }.pickerStyle(.segmented)
+                    }
+                    if parts.contains(where: { $0.name.hasPrefix("Hair strand") }) {
+                        Button("Combine \(chosen.count) strands", action: combine).buttonStyle(.bordered).disabled(chosen.count < 2 || busy)
+                        Text("Tap strands to select them.").font(.caption).foregroundColor(.gray)
+                    }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 105))]) {
                         ForEach(parts) { p in
-                            ShareLink(item: p.url) {
-                                VStack {
-                                    Image(uiImage: p.image).resizable().scaledToFit().frame(height: 120)
-                                    Text(p.name).font(.caption).lineLimit(1)
-                                }
-                                .padding(6).frame(maxWidth: .infinity)
-                                .background(Theme.card, in: RoundedRectangle(cornerRadius: 8))
+                            if p.name.hasPrefix("Hair strand") {
+                                Button { if chosen.remove(p.id) == nil { chosen.insert(p.id) } } label: { tile(p) }
+                            } else {
+                                ShareLink(item: p.url) { tile(p) }
                             }
                         }
                     }
@@ -871,7 +884,7 @@ struct PartsStudioView: View {
         .onAppear { if let id = resume { restore(id) } else if !ready { ask = true } }
         .alert("Download Parts Studio?", isPresented: $ask) {
             Button("Proceed", action: download)
-            Button("Cancel", role: .cancel, action: onClose)
+            Button("Cancel", role: .cancel) {}
         } message: {
             Text("This part is going to be \(ModelStore.sizeText). Would you like to proceed?")
         }
@@ -902,6 +915,97 @@ struct PartsStudioView: View {
             try ProjectStore.saveParts(projectID, source: img, psd: file, layers: parts.map { ($0.name, $0.url) })
             status = "Project saved."
         } catch { status = error.localizedDescription }
+    }
+
+    private func tile(_ p: PartLayer) -> some View {
+        VStack {
+            Image(uiImage: p.image).resizable().scaledToFit().frame(height: 120)
+                .background {                      // preview only: exported files stay transparent
+                    if backdrop == 0 {
+                        Canvas { c, size in
+                            c.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
+                            for y in 0...Int(size.height / 8) {
+                                for x in 0...Int(size.width / 8) where (x + y) % 2 == 1 {
+                                    c.fill(Path(CGRect(x: x * 8, y: y * 8, width: 8, height: 8)), with: .color(Color(white: 0.7)))
+                                }
+                            }
+                        }.clipped()
+                    } else {
+                        Color(white: backdrop == 1 ? 0.75 : backdrop == 2 ? 1 : 0.14)
+                    }
+                }
+            Text(p.name).font(.caption).lineLimit(1)
+        }
+        .padding(6).frame(maxWidth: .infinity)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary, lineWidth: chosen.contains(p.id) ? 2 : 0))
+    }
+
+    func combine() {
+        let picked = parts.filter { chosen.contains($0.id) }
+        guard picked.count > 1, let first = picked.first, let at = parts.firstIndex(where: { $0.id == first.id }) else { return }
+        let size = CGSize(width: first.image.size.width * first.image.scale, height: first.image.size.height * first.image.scale)
+        let f = UIGraphicsImageRendererFormat(); f.scale = 1; f.opaque = false
+        let merged = UIGraphicsImageRenderer(size: size, format: f).image { _ in
+            for p in picked { p.image.draw(in: CGRect(origin: .zero, size: size)) }
+        }
+        let name = "Hair strand " + picked.map { String($0.name.dropFirst("Hair strand ".count)) }.joined(separator: "+")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(name).png")
+        do {
+            try merged.pngData()?.write(to: url)
+            var list = parts
+            list[at] = PartLayer(name: name, image: merged, url: url)
+            list.removeAll { p in chosen.contains(p.id) && p.id != list[at].id }
+            psd = try layeredPSD(list)
+            parts = list; chosen = []
+            projectID = UUID(); save()          // saved as a new project, the earlier one is kept
+        } catch { status = error.localizedDescription }
+    }
+
+    private func layeredPSD(_ list: [PartLayer]) throws -> URL {
+        guard let base = list.first?.image.cgImage else { throw Failure("No layers") }
+        let w = base.width, h = base.height
+        var records = Data(), planes = Data(), flat = [UInt8](repeating: 0, count: w * h * 4)
+        for part in list {
+            var px = [UInt8](repeating: 0, count: w * h * 4)
+            px.withUnsafeMutableBytes { b in
+                if let cg = part.image.cgImage, let c = CGContext(data: b.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                    c.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+                }
+            }
+            var x0 = w, y0 = h, x1 = 0, y1 = 0
+            for i in 0..<(w * h) where px[i * 4 + 3] > 0 {
+                let a = Int(px[i * 4 + 3])
+                for c in 0..<3 { px[i * 4 + c] = UInt8(min(255, Int(px[i * 4 + c]) * 255 / a)) }
+                for c in 0..<4 { flat[i * 4 + c] = px[i * 4 + c] }
+                x0 = min(x0, i % w); x1 = max(x1, i % w + 1); y0 = min(y0, i / w); y1 = max(y1, i / w + 1)
+            }
+            if x1 == 0 { x0 = 0; y0 = 0; x1 = 1; y1 = 1 }
+            let area = (x1 - x0) * (y1 - y0)
+            for v in [y0, x0, y1, x1] { records.be32(v) }
+            records.be16(4)
+            for ch in [-1, 0, 1, 2] { records.be16(ch); records.be32(area + 2) }
+            records.append(contentsOf: Array("8BIMnorm".utf8)); records.append(contentsOf: [255, 0, 0, 0])
+            var label = [UInt8(min(255, part.name.utf8.count))] + Array(part.name.utf8.prefix(255))
+            while label.count % 4 != 0 { label.append(0) }
+            records.be32(8 + label.count); records.be32(0); records.be32(0); records.append(contentsOf: label)
+            for c in [3, 0, 1, 2] {
+                planes.be16(0)
+                for y in y0..<y1 { for x in x0..<x1 { planes.append(px[(y * w + x) * 4 + c]) } }
+            }
+        }
+        var info = Data()
+        info.be16(-list.count); info.append(records); info.append(planes)
+        if info.count % 2 != 0 { info.append(0) }
+        var d = Data("8BPS".utf8)
+        d.be16(1); d.append(Data(count: 6)); d.be16(4); d.be32(h); d.be32(w); d.be16(8); d.be16(3)
+        d.be32(0); d.be32(0)
+        d.be32(info.count + 8); d.be32(info.count); d.append(info); d.be32(0); d.be16(0)
+        for c in 0..<4 { d.append(contentsOf: stride(from: c, to: flat.count, by: 4).map { flat[$0] }) }
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("character-layers.psd")
+        try d.write(to: out)
+        return out
     }
 
     func download() {
