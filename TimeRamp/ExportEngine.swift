@@ -37,6 +37,8 @@ struct ExportOptions: Equatable {
     var previewMaxSide = 0               // longest side in pixels, 0 = full size
     var holds: [ClosedRange<Double>] = []  // clip fractions locked to real frames, no AI
     var holdRedraws = true                   // no AI between two different drawings (it ghosts)
+    var cutStill = true                      // remove near-still moments after export
+    var redoBad = true                       // second attempt for frames Warp guard rejects
     var auditCuts = false                    // save output frames around cuts as PNGs
     var warpGuard = true                 // replace AI blocks that have no match in either source frame by the nearer source frame
     var maxHold = 0.12                   // longest time one picture may stay on screen before the rest is cut (seconds)
@@ -689,7 +691,7 @@ final class ExportJob: ObservableObject {
         let began = Date()
         var rifeFailed = false
         var rifeError = ""
-        var snapped = 0, auditSaved = 0, redrawHolds = 0
+        var snapped = 0, auditSaved = 0, redrawHolds = 0, redone = 0
         let auditContext = CIContext()
         CutAudit.reset()
         DispatchQueue.main.async { self.badge = "" }
@@ -829,8 +831,20 @@ final class ExportJob: ObservableObject {
                 if !done, let r = rife, !rifeFailed {
                     r.pairKey = (Int64(plan.a) << 32) | Int64(plan.b)
                     do {
-                        try r.interpolate(from: fa, to: fb, t: plan.t, output: dstBuf); done = true; aiFrames += 1
-                        if opts.warpGuard { let g = warpTool.apply(synth: dstBuf, a: fa, b: fb, t: Double(plan.t), key: (plan.a, plan.b)); guardBad += g.0; guardAll += g.1
+                        try r.interpolateScaled(from: fa, to: fb, t: plan.t, output: dstBuf); done = true; aiFrames += 1
+                        if opts.warpGuard {
+                            var g = warpTool.apply(synth: dstBuf, a: fa, b: fb, t: Double(plan.t), key: (plan.a, plan.b))
+                            // Poor frame: rebuild it in two smaller steps and keep whichever attempt scores better
+                            if opts.redoBad && g.1 > 0 && Double(g.0) / Double(g.1) > 0.04, let mid = newOutBuffer(), let again = newOutBuffer() {
+                                r.pairKey = -Int64(n * 2 + 1)
+                                try r.interpolateScaled(from: fa, to: fb, t: 0.5, output: mid)
+                                r.pairKey = -Int64(n * 2 + 2)
+                                if plan.t < 0.5 { try r.interpolateScaled(from: fa, to: mid, t: plan.t * 2, output: again) }
+                                else { try r.interpolateScaled(from: mid, to: fb, t: plan.t * 2 - 1, output: again) }
+                                let second = warpTool.apply(synth: again, a: fa, b: fb, t: Double(plan.t), key: (plan.a, plan.b))
+                                if second.0 < g.0 { Blender.blend(again, again, t: 0, into: dstBuf); g = second; redone += 1 }
+                            }
+                            guardBad += g.0; guardAll += g.1
                         }
                     }
                     catch { throw ExportError(message: "RIFE failed on frame \(n - n0 + 1): \(error.localizedDescription). Export stopped.") }
@@ -927,6 +941,8 @@ final class ExportJob: ObservableObject {
         writer.finishWriting { sem.signal() }
         sem.wait()
         guard writer.status == .completed else { throw writer.error ?? ExportError(message: "Export failed") }
+        var trimmed = (url: outURL, removed: 0)
+        if opts.cutStill { trimmed = try StillCutter.cut(outURL) }
         var summaryText = "\(aiFrames) AI frames, \(panFrames) pan-locked frames, \(flowFrames) optical-flow frames, \(blendFrames) blended, \(heldFrames) original (\(guardFrames) held at flashes / fast swaps)"
         if opts.motionBlur { summaryText += " · motion blur on \(blurFrames) frames (applied on top)" }
         if opts.motionBlur && blurFrames == 0 { summaryText += " · blur did not run: no motion found or optical flow failed" }
@@ -949,12 +965,13 @@ final class ExportJob: ObservableObject {
         summaryText += " · dead frames \(Int((heldRatio * 100).rounded()))% \(useDedupe ? "stripped before interpolation" : "kept")"
         if guardAll > 0 { summaryText += String(format: " · warp guard replaced %.1f%% of AI blocks", Double(guardBad) / Double(guardAll) * 100) }
         summaryText += note
+        summaryText += " · \(redone) frames redone · \(trimmed.removed) still frames cut"
         let device = opts.useGPU && RIFEInterpolator.gpuAvailable() ? "GPU" : "CPU"
         let engineName = opts.mode == .rife ? "RIFE 4.25" : "\(opts.mode)"
         let status = "\(engineName) · \(device) · \(guardFrames) cut/flash holds · \(redrawHolds) redraw holds · Warp guard: \(guardBad) blocks, \(snapped) whole frames snapped"
         DispatchQueue.main.async { self.badge = status }
         DispatchQueue.main.async { self.summary = summaryText }
-        return outURL
+        return trimmed.url
     }
 }
 
