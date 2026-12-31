@@ -22,6 +22,7 @@ struct HomeView: View {
     @EnvironmentObject private var curve: SpeedCurve
     @EnvironmentObject private var timeline: Timeline
     @State private var parts = false
+    @State private var credits = false
     @State private var resume: UUID?
     @State private var projects = ProjectStore.all()
     @Environment(\.scenePhase) private var phase
@@ -37,7 +38,7 @@ struct HomeView: View {
                     header.padding(.horizontal, 12).padding(.bottom, 10)
                     HStack(spacing: 8) { ForEach(row1) { tile($0, width: nil) } }.padding(.horizontal, 12)
                     ProjectShelf(projects: projects, open: openProject, changed: reload).padding(.top, 14)
-                    Text("Credits to Camie").font(.system(size: 13, weight: .medium)).foregroundColor(.gray)
+                    Button("Credits to Camie · Licenses") { credits = true }.font(.system(size: 13, weight: .medium)).foregroundColor(.gray)
                         .frame(maxWidth: .infinity).padding(.top, 22)
                 }
                 .padding(.top, 8).padding(.bottom, 48)
@@ -54,6 +55,7 @@ struct HomeView: View {
             }
         }
         .sheet(isPresented: $backgrounds) { BackgroundSheet() }
+        .sheet(isPresented: $credits) { CreditsView() }
         .fullScreenCover(isPresented: $parts) { PartsStudioView(resume: resume, onClose: { parts = false; reload() }) }
         .onChange(of: phase) { p in if p != .active && editor { ProjectStore.saveRemap(player, curve, timeline) } }
         .onChange(of: pick) { item in
