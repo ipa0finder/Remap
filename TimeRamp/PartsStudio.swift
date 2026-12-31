@@ -4,6 +4,7 @@ import CoreML
 import Vision
 import CoreImage
 import Compression
+import UniformTypeIdentifiers
 import os
 
 func unzip(_ url: URL, to dir: URL) throws {
@@ -133,11 +134,12 @@ private func makeImage(_ px: [UInt8], _ w: Int, _ h: Int, gray: Bool = false) th
 
 private struct Splitter {
     var cutStrands = false
+    var prune = true
     var hard = false              // pixel art: no soft edges, repaint in the source palette
     let w: Int, h: Int
     var px: [UInt8]              // RGBA; alpha 0 = background
     var part: [Int] = []         // per pixel, -1 = background
-    static let names = ["Back Hair", "Body and clothes", "Neck", "Face", "Mouth", "Nose", "Eyes", "Brows", "Front Hair", "Hands and arms"]
+    static let names = ["back hair", "topwear", "neck", "face", "mouth", "nose", "irides", "eyebrow", "front hair", "handwear"]
     // 19 face-parsing classes -> layer (ears and earrings join Face, glasses join Eyes)
     static let map = [1, 3, 7, 7, 6, 6, 6, 3, 3, 3, 5, 4, 4, 4, 2, 1, 1, 8, 8]
 
@@ -485,8 +487,8 @@ private struct Splitter {
             if disc[p] && (dx * dx + dy * dy <= radius * radius * 0.25 || white[p]) && (ink[p] || white[p]) { copy(p, &pupil) }
             if ink[p] && !disc[p] { if p / w < cy { copy(p, &lash) } else { copy(p, &lower) } }
         }
-        return [("eyewhite-" + side, sclera), ("iris-" + side, full), ("pupil-" + side, pupil),
-                ("lower-eyelid-" + side, lower), ("upper-eyelash-" + side, lash)]
+        return [("eyewhite-" + side, sclera), ("irides-" + side, full), ("pupil-" + side, pupil),
+                ("lower-eyelid-" + side, lower), ("eyelash-" + side, lash)]
     }
 
     /// Numbered strands are the thin tips left over when the thick hair mass is opened away.
@@ -544,6 +546,55 @@ private struct Splitter {
             if inside.filter({ $0 }).count < w * h * 35 / 100 {     // bigger than this is a background, not a bubble
                 let bubble = dilate(inside, steps: 5) { _ in true }
                 for p in 0..<(w * h) where bubble[p] { px[p * 4 + 3] = 0 }
+            }
+        }
+    }
+
+    /// Removes white regions touching the picture edge (background, open bubbles), then small floating leftovers.
+    mutating func pruneWhite() {
+        let n = w * h
+        func bright(_ p: Int) -> Bool { px[p * 4 + 3] > 0 && Int(px[p * 4]) + Int(px[p * 4 + 1]) + Int(px[p * 4 + 2]) > 690 }
+        let edge = (0..<n).map { p -> Bool in (p < w || p >= n - w || p % w == 0 || p % w == w - 1) && bright(p) }
+        let white = dilate(edge, steps: w + h) { bright($0) }
+        for p in 0..<n where white[p] { px[p * 4 + 3] = 0 }
+        var seen = [Bool](repeating: false, count: n), pieces: [[Int]] = []
+        for start in 0..<n where px[start * 4 + 3] > 0 && !seen[start] {
+            var queue = [start], head = 0
+            seen[start] = true
+            while head < queue.count {
+                for q in around(queue[head]) where px[q * 4 + 3] > 0 && !seen[q] { seen[q] = true; queue.append(q) }
+                head += 1
+            }
+            pieces.append(queue)
+        }
+        let largest = pieces.map { $0.count }.max() ?? 0
+        for piece in pieces where piece.count * 10 < largest { for p in piece { px[p * 4 + 3] = 0 } }
+    }
+
+    /// A skin patch fenced off by line art that reaches from the face into the body is a hand or arm.
+    mutating func claimArms() {
+        let skin = (0..<3).map { c -> Int in
+            let v = (0..<(w * h)).filter { part[$0] == 3 }.map { Int(px[$0 * 4 + c]) }.sorted()
+            return v.isEmpty ? -999 : v[v.count / 2]
+        }
+        func isSkin(_ p: Int) -> Bool {
+            (part[p] == 1 || part[p] == 3) && abs(Int(px[p * 4]) - skin[0]) + abs(Int(px[p * 4 + 1]) - skin[1]) + abs(Int(px[p * 4 + 2]) - skin[2]) < 60
+        }
+        var seen = [Bool](repeating: false, count: w * h), pieces: [[Int]] = []
+        for start in 0..<(w * h) where !seen[start] && isSkin(start) {
+            var queue = [start], head = 0
+            seen[start] = true
+            while head < queue.count {
+                for q in around(queue[head]) where !seen[q] && isSkin(q) { seen[q] = true; queue.append(q) }
+                head += 1
+            }
+            pieces.append(queue)
+        }
+        let faceArea = part.filter { $0 == 3 }.count
+        pieces.sort { (a: [Int], b: [Int]) -> Bool in a.count > b.count }
+        for piece in pieces.dropFirst() where piece.count * 1000 > faceArea * 15 {
+            if piece.contains(where: { part[$0] == 1 }) && piece.contains(where: { part[$0] == 3 }) {
+                for p in piece { part[p] = 9 }
             }
         }
     }
@@ -709,9 +760,10 @@ private struct Splitter {
         try? FileManager.default.removeItem(at: debugDir)
         try FileManager.default.createDirectory(at: debugDir, withIntermediateDirectories: true)
         try autoreleasepool { try copy.removeBubbles() }
+        if copy.prune { copy.pruneWhite() }
         try autoreleasepool { try copy.split(try load("Parts")) }
         var ovals = copy.features(), names = Splitter.names, sharp: [Int: [Bool]] = [:]
-        var dropped: [Oval] = []
+        let dropped: [Oval] = []
         let flat: [(Int, Oval)] = (4...7).flatMap { id in (ovals[id] ?? []).map { (id, $0) } }
         let hair: Oval? = copy.box([8]).map { b in (Double(b.0 + b.2) / 2, Double(b.1 + b.3) / 2, Double(b.2 - b.0) / 2, Double(b.3 - b.1) / 2) }
         let hands = (try? copy.handBoxes()) ?? []
@@ -728,6 +780,11 @@ private struct Splitter {
             let face = copy.part.filter { $0 == 3 }.count
             let inHand = (0..<(w * h)).filter { m[$0] && copy.part[$0] >= 0 }
             if inHand.filter({ copy.part[$0] == 3 }).count * 2 < face { for p in inHand { copy.part[p] = 9 } }
+        }
+        copy.claimArms()
+        if copy.part.contains(9) {                    // widen hands slightly so no rim is left on the cheek
+            let grown = copy.dilate(copy.part.map { $0 == 9 }, steps: 3) { copy.part[$0] == 1 || copy.part[$0] == 3 }
+            for p in 0..<(w * h) where grown[p] { copy.part[p] = 9 }
         }
         for (i, item) in flat.enumerated() {
             let (id, o) = item
@@ -795,7 +852,9 @@ private struct Splitter {
                 let mid = (face.0 + face.2) / 2
                 var left = layer, right = layer
                 for i in 0..<(w * h) { if i % w < mid { right[i * 4 + 3] = 0 } else { left[i * 4 + 3] = 0 } }
-                sides = [("eyebrow-l", left), ("eyebrow-r", right)]
+                // see-through style L/R rule: split only when nothing connects across the midline
+                let joined = mid > 0 && mid < w && (0..<h).contains { layer[($0 * w + mid - 1) * 4 + 3] > 0 && layer[($0 * w + mid) * 4 + 3] > 0 }
+                if !joined { sides = [("eyebrow-l", left), ("eyebrow-r", right)] }
             } else if id == 8 && cutStrands {
                 sides = copy.strands(layer)
             }
@@ -868,6 +927,8 @@ struct PartsStudioView: View {
     @State private var sharpen = true
     @State private var pixelArt = false
     @State private var cutHair = false
+    @State private var pruneWhiteOn = true
+    @State private var importing = false
     @State private var backdrop = 0
     @State private var chosen: Set<UUID> = []
     @AppStorage("partsTier") private var tier = 0
@@ -895,6 +956,7 @@ struct PartsStudioView: View {
                         Toggle("Upscale small images first", isOn: $sharpen).disabled(busy || pixelArt)
                         Toggle("Pixel art (hard edges)", isOn: $pixelArt).disabled(busy)
                         Toggle("Cut hair strands", isOn: $cutHair).disabled(busy)
+                        Toggle("Remove white edges and bubbles", isOn: $pruneWhiteOn).disabled(busy)
                         Button("Make Layers", action: make).buttonStyle(.bordered).disabled(source == nil || busy)
                     }
                     if busy { ProgressView() }
@@ -927,6 +989,9 @@ struct PartsStudioView: View {
             }
         }
         .foregroundColor(Color.primary).tint(.gray)
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.zip]) { result in
+            if case .success(let url) = result { importLayers(url) }
+        }
         .onAppear { if let id = resume { restore(id) } else if !ready { ask = true } }
         .alert("Download Parts Studio?", isPresented: $ask) {
             Button("Proceed", action: download)
@@ -987,6 +1052,25 @@ struct PartsStudioView: View {
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary, lineWidth: chosen.contains(p.id) ? 2 : 0))
     }
 
+    /// Loads the layer pictures from the decompose-psd download. File names give the order.
+    func importLayers(_ zip: URL) {
+        let scoped = zip.startAccessingSecurityScopedResource()
+        defer { if scoped { zip.stopAccessingSecurityScopedResource() } }
+        do {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try unzip(zip, to: dir)
+            let files = ((FileManager.default.enumerator(at: dir, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL }) ?? [])
+                .filter { ["png", "webp"].contains($0.pathExtension.lowercased()) }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            let list = files.compactMap { url in
+                UIImage(contentsOfFile: url.path).map { PartLayer(name: String(url.deletingPathExtension().lastPathComponent.dropFirst(3)), image: $0, url: url) }
+            }
+            guard let first = list.first else { throw Failure("No layer pictures in that zip") }
+            psd = try layeredPSD(list)
+            parts = list; chosen = []; source = first.image; projectID = UUID(); save()
+        } catch { status = error.localizedDescription }
+    }
+
     func combine() {
         let picked = parts.filter { chosen.contains($0.id) }
         guard picked.count > 1, let first = picked.first, let at = parts.firstIndex(where: { $0.id == first.id }) else { return }
@@ -1001,7 +1085,8 @@ struct PartsStudioView: View {
             try merged.pngData()?.write(to: url)
             var list = parts
             list[at] = PartLayer(name: name, image: merged, url: url)
-            list.removeAll { p in chosen.contains(p.id) && p.id != list[at].id }
+            let keep = list[at].id
+            list.removeAll { p in chosen.contains(p.id) && p.id != keep }
             psd = try layeredPSD(list)
             parts = list; chosen = []
             projectID = UUID(); save()          // saved as a new project, the earlier one is kept
@@ -1067,7 +1152,7 @@ struct PartsStudioView: View {
     func make() {
         guard let img = source else { return }
         busy = true; parts = []; psd = nil; status = "Upscaling, splitting and redrawing on your iPhone…"
-        let strandCut = cutHair, pixel = pixelArt, up = sharpen && !pixelArt
+        let pruneOn = pruneWhiteOn, strandCut = cutHair, pixel = pixelArt, up = sharpen && !pixelArt
         Task { @MainActor in
             do {
                 let (file, layers, gaps, note) = try await Task.detached(priority: .userInitiated) { () -> (URL, [PartLayer], Int, String) in
@@ -1077,6 +1162,7 @@ struct PartsStudioView: View {
                     var splitter = try Splitter(input)
                     splitter.hard = pixel
                     splitter.cutStrands = strandCut
+                    splitter.prune = pruneOn
                     let (file, layers, gaps) = try splitter.run()
                     return (file, layers, gaps, note)
                 }.value
